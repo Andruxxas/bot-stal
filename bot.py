@@ -21,7 +21,13 @@ client = discord.Client(intents=intents)
 def load_state() -> dict:
     if STATE_FILE.exists():
         return json.loads(STATE_FILE.read_text(encoding="utf-8"))
-    return {"started_at": None, "sent_20m": False}
+    return {
+        "initialized": False,
+        "last_start": None,
+        "last_end": None,
+        "sent_20m": False,
+        "sent_end": False,
+    }
 
 
 def save_state(state: dict) -> None:
@@ -31,43 +37,26 @@ def save_state(state: dict) -> None:
     )
 
 
-def parse_emission(payload: object) -> tuple[bool, datetime | None] | None:
-    """
-    Возвращает:
-    - None, если API вернул ошибку (например, success=False) — пропускаем тик без смены состояния.
-    - (is_active, started_at), когда данные валидны.
-    """
-    if not isinstance(payload, dict):
+def parse_dt(value: object) -> datetime | None:
+    if not value:
         return None
-
-    if payload.get("success") is False:
-        return None
-
-    data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
-
-    active = bool(
-        data.get("active")
-        or data.get("is_active")
-        or data.get("emission_active")
-        or False
+    if isinstance(value, (int, float)):
+        return datetime.fromtimestamp(value, tz=timezone.utc)
+    return datetime.fromisoformat(str(value).replace("Z", "+00:00")).astimezone(
+        timezone.utc
     )
 
-    raw_start = (
-        data.get("started_at")
-        or data.get("start_time")
-        or data.get("last_emission")
-        or data.get("start")
-    )
 
-    started_at = None
-    if isinstance(raw_start, (int, float)):
-        started_at = datetime.fromtimestamp(raw_start, tz=timezone.utc)
-    elif raw_start:
-        started_at = datetime.fromisoformat(
-            str(raw_start).replace("Z", "+00:00")
-        ).astimezone(timezone.utc)
+def parse_emission(payload: object) -> tuple[datetime | None, datetime | None] | None:
+    if not isinstance(payload, dict) or payload.get("success") is not True:
+        return None
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        return None
 
-    return active, started_at
+    prev_start = parse_dt(data.get("previousStart"))
+    prev_end = parse_dt(data.get("previousEnd"))
+    return prev_start, prev_end
 
 
 async def watcher_loop() -> None:
@@ -80,7 +69,6 @@ async def watcher_loop() -> None:
         return
 
     print(f"[watcher] Опрос запущен: {SOURCE_URL} (каждые {POLL_INTERVAL}с)", flush=True)
-    last_logged_payload = None
 
     headers = {
         "User-Agent": "Mozilla/5.0",
@@ -97,47 +85,60 @@ async def watcher_loop() -> None:
                     resp.raise_for_status()
                     data = await resp.json(content_type=None)
 
-                if data != last_logged_payload:
-                    print(f"[watcher] Payload: {data}", flush=True)
-                    last_logged_payload = data
-
                 parsed = parse_emission(data)
                 if parsed is None:
-                    print(f"[watcher] API вернул ошибку, тик пропущен: {data}", flush=True)
+                    print(f"[watcher] Некорректный ответ API: {data}", flush=True)
                     await asyncio.sleep(POLL_INTERVAL)
                     continue
 
-                is_active, site_start = parsed
+                prev_start, prev_end = parsed
                 now = datetime.now(timezone.utc)
 
-                started_raw = state.get("started_at")
-                started_at = (
-                    datetime.fromisoformat(started_raw).astimezone(timezone.utc)
-                    if started_raw
-                    else None
-                )
+                start_iso = prev_start.isoformat() if prev_start else None
+                end_iso = prev_end.isoformat() if prev_end else None
 
-                # 1. Начало выброса
-                if is_active and started_at is None:
-                    started_at = site_start or now
-                    state["started_at"] = started_at.isoformat()
+                # Первый запуск: фиксируем текущее состояние без ложных уведомлений
+                if not state.get("initialized"):
+                    state["initialized"] = True
+                    state["last_start"] = start_iso
+                    state["last_end"] = end_iso
+                    state["sent_20m"] = True
+                    state["sent_end"] = True
+                    save_state(state)
+                    print(
+                        f"[watcher] Инициализация: start={start_iso}, end={end_iso}",
+                        flush=True,
+                    )
+                    await asyncio.sleep(POLL_INTERVAL)
+                    continue
+
+                # 1. Начало нового выброса
+                if prev_start is not None and start_iso != state.get("last_start"):
+                    state["last_start"] = start_iso
                     state["sent_20m"] = False
+                    state["sent_end"] = False
                     save_state(state)
                     await channel.send("☢️ **Выброс начался.**")
 
                 # 2. 20-я минута выброса
-                elif is_active and started_at is not None:
-                    if not state.get("sent_20m") and now >= started_at + timedelta(
-                        minutes=20
-                    ):
-                        state["sent_20m"] = True
-                        save_state(state)
-                        await channel.send("⏱️ **20-я минута выброса.**")
+                if (
+                    prev_start is not None
+                    and not state.get("sent_20m")
+                    and now >= prev_start + timedelta(minutes=20)
+                ):
+                    state["sent_20m"] = True
+                    save_state(state)
+                    await channel.send("⏱️ **20-я минута выброса.**")
 
                 # 3. Окончание выброса
-                elif not is_active and started_at is not None:
-                    state["started_at"] = None
-                    state["sent_20m"] = False
+                if (
+                    prev_end is not None
+                    and end_iso != state.get("last_end")
+                    and not state.get("sent_end")
+                    and (prev_start is None or prev_end >= prev_start)
+                ):
+                    state["last_end"] = end_iso
+                    state["sent_end"] = True
                     save_state(state)
                     await channel.send("✅ **Выброс закончился.**")
 
