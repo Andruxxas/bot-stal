@@ -369,4 +369,227 @@ async def sync_live_card(
     try:
         await msg.edit(embed=embed)
         live_state["last_signature"] = signature
-        live_
+        live_state["last_edit_ts"] = now_ts
+        save_state(state)
+    except discord.NotFound:
+        live_state["message_id"] = None
+        save_state(state)
+    except Exception as exc:
+        print(
+            f"[live] Ошибка обновления карточки: {type(exc).__name__}: {exc}",
+            flush=True,
+        )
+
+
+async def emission_loop(
+    session: aiohttp.ClientSession,
+    channel: discord.abc.Messageable,
+    state: dict,
+    snapshot: dict,
+) -> None:
+    if not SOURCE_URL:
+        print("[emission] SOURCE_URL не задан — опрос выключен", flush=True)
+        return
+
+    print(f"[emission] Опрос запущен: {SOURCE_URL} (каждые {POLL_INTERVAL}с)", flush=True)
+    em_state = state["emission"]
+    em_state.setdefault("history_starts", [])
+
+    while not client.is_closed():
+        try:
+            data = await fetch_json(session, SOURCE_URL)
+            parsed = parse_emission(data)
+            if parsed is None:
+                print(f"[emission] Некорректный ответ API: {data}", flush=True)
+            else:
+                prev_start = parsed["start"]
+                prev_end = parsed["end"]
+                now = datetime.now(timezone.utc)
+                start_iso = prev_start.isoformat() if prev_start else None
+                end_iso = prev_end.isoformat() if prev_end else None
+
+                snapshot["emission_start"] = start_iso
+                snapshot["emission_end"] = end_iso
+                snapshot["emission_next_start"] = (
+                    parsed["next_start"].isoformat() if parsed["next_start"] else None
+                )
+
+                if not em_state.get("initialized"):
+                    em_state["initialized"] = True
+                    em_state["last_start"] = start_iso
+                    em_state["last_end"] = end_iso
+                    em_state["sent_20m"] = True
+                    em_state["sent_end"] = True
+                    if start_iso and start_iso not in em_state["history_starts"]:
+                        em_state["history_starts"].append(start_iso)
+                    save_state(state)
+                    print(
+                        f"[emission] Инициализация: start={start_iso}, end={end_iso}",
+                        flush=True,
+                    )
+                else:
+                    if prev_start is not None and start_iso != em_state.get("last_start"):
+                        em_state["last_start"] = start_iso
+                        em_state["sent_20m"] = False
+                        em_state["sent_end"] = False
+                        if start_iso not in em_state["history_starts"]:
+                            em_state["history_starts"].append(start_iso)
+                            em_state["history_starts"] = em_state["history_starts"][-15:]
+                        save_state(state)
+                        await channel.send("☢️ **Выброс начался.**")
+
+                    if (
+                        prev_start is not None
+                        and not em_state.get("sent_20m")
+                        and now >= prev_start + timedelta(minutes=20)
+                    ):
+                        em_state["sent_20m"] = True
+                        save_state(state)
+                        await channel.send("⏱️ **20-я минута выброса.**")
+
+                    if (
+                        prev_end is not None
+                        and end_iso != em_state.get("last_end")
+                        and not em_state.get("sent_end")
+                        and (prev_start is None or prev_end >= prev_start)
+                    ):
+                        em_state["last_end"] = end_iso
+                        em_state["sent_end"] = True
+                        save_state(state)
+                        await channel.send("✅ **Выброс закончился.**")
+
+                await sync_live_card(channel, state, snapshot)
+        except Exception as exc:
+            print(f"[emission] Ошибка опроса: {type(exc).__name__}: {exc}", flush=True)
+
+        await asyncio.sleep(POLL_INTERVAL)
+
+
+async def snowstorm_loop(
+    session: aiohttp.ClientSession,
+    channel: discord.abc.Messageable,
+    state: dict,
+    snapshot: dict,
+) -> None:
+    if not SNOWSTORM_URL:
+        print("[snowstorm] SNOWSTORM_URL не задан — опрос выключен", flush=True)
+        return
+
+    print(
+        f"[snowstorm] Опрос запущен: {SNOWSTORM_URL} (каждые {POLL_INTERVAL}с)",
+        flush=True,
+    )
+    storm_state = state["snowstorm"]
+    storm_state.setdefault("last_end", None)
+    storm_state.setdefault("sent_20m", False)
+    storm_state.setdefault("sent_end", False)
+
+    await asyncio.sleep(min(3, POLL_INTERVAL // 2))
+
+    while not client.is_closed():
+        try:
+            data = await fetch_json(session, SNOWSTORM_URL)
+            parsed = parse_snowstorm_ru(data)
+            if parsed is None:
+                print(f"[snowstorm] Некорректный ответ API: {data}", flush=True)
+            else:
+                active_start = parsed["active_start"]
+                last_start = parsed["last_start"]
+                last_end = parsed["last_end"]
+
+                effective_start = active_start or last_start
+                now = datetime.now(timezone.utc)
+
+                start_iso = effective_start.isoformat() if effective_start else None
+                end_iso = last_end.isoformat() if last_end else None
+
+                snapshot["storm_start"] = start_iso
+                snapshot["storm_end"] = end_iso
+                snapshot["storm_active"] = active_start is not None
+
+                if not storm_state.get("initialized"):
+                    storm_state["initialized"] = True
+                    storm_state["last_start"] = start_iso
+                    storm_state["last_end"] = end_iso
+                    storm_state["sent_20m"] = True
+                    storm_state["sent_end"] = True
+                    save_state(state)
+                    print(
+                        f"[snowstorm] Инициализация RU: start={start_iso}, end={end_iso}",
+                        flush=True,
+                    )
+                else:
+                    prev_start = parse_dt(storm_state.get("last_start"))
+                    is_real_new_start = False
+
+                    if effective_start is not None and start_iso != storm_state.get(
+                        "last_start"
+                    ):
+                        if prev_start is None:
+                            is_real_new_start = True
+                        else:
+                            delta = abs((effective_start - prev_start).total_seconds())
+                            is_real_new_start = (
+                                delta >= SNOWSTORM_JITTER_THRESHOLD.total_seconds()
+                            )
+
+                        storm_state["last_start"] = start_iso
+
+                        if is_real_new_start:
+                            storm_state["sent_20m"] = False
+                            storm_state["sent_end"] = False
+                            save_state(state)
+                            msk_time = effective_start.astimezone(MSK).strftime("%H:%M:%S")
+                            await channel.send(
+                                f"❄️ **Снежная буря началась.** (время начала: {msk_time} МСК)"
+                            )
+                        else:
+                            save_state(state)
+                            print(
+                                f"[snowstorm] Игнор мелкого сдвига старта: {prev_start.isoformat()} -> {start_iso}",
+                                flush=True,
+                            )
+
+                    if (
+                        effective_start is not None
+                        and not storm_state.get("sent_20m")
+                        and now >= effective_start + timedelta(minutes=20)
+                    ):
+                        storm_state["sent_20m"] = True
+                        save_state(state)
+                        await channel.send(
+                            "⏳ **До конца снежной бури осталось ~10 минут.**"
+                        )
+
+                    if (
+                        last_end is not None
+                        and end_iso != storm_state.get("last_end")
+                        and not storm_state.get("sent_end")
+                        and (effective_start is None or last_end >= effective_start)
+                    ):
+                        storm_state["last_end"] = end_iso
+                        storm_state["sent_end"] = True
+                        save_state(state)
+                        msk_end = last_end.astimezone(MSK).strftime("%H:%M:%S")
+                        await channel.send(
+                            f"✅ **Снежная буря закончилась.** (окончание: {msk_end} МСК)"
+                        )
+
+                await sync_live_card(channel, state, snapshot)
+        except Exception as exc:
+            print(
+                f"[snowstorm] Ошибка опроса: {type(exc).__name__}: {exc}", flush=True
+            )
+
+        await asyncio.sleep(POLL_INTERVAL)
+
+
+async def watcher_loop() -> None:
+    await client.wait_until_ready()
+    channel = client.get_channel(CHANNEL_ID) or await client.fetch_channel(CHANNEL_ID)
+    state = load_state()
+
+    snapshot = {
+        "emission_start": state["emission"].get("last_start"),
+        "emission_end": state["emission"].get("last_end"),
+        "emission_next_start": state["
