@@ -147,7 +147,13 @@ async def get_or_create_live_message(
 
     if msg_id:
         try:
-            return await channel.fetch_message(int(msg_id))
+            msg = await channel.fetch_message(int(msg_id))
+            if not getattr(msg, "pinned", False) and hasattr(msg, "pin"):
+                try:
+                    await msg.pin(reason="Live-статус выбросов и бури")
+                except Exception:
+                    pass
+            return msg
         except Exception:
             pass
 
@@ -159,6 +165,11 @@ async def get_or_create_live_message(
                     if "Live-статус" in title:
                         live_state["message_id"] = msg.id
                         save_state(state)
+                        if not getattr(msg, "pinned", False) and hasattr(msg, "pin"):
+                            try:
+                                await msg.pin(reason="Live-статус выбросов и бури")
+                            except Exception:
+                                pass
                         return msg
         except Exception:
             pass
@@ -170,12 +181,29 @@ async def get_or_create_live_message(
             color=discord.Color.blurple(),
             timestamp=datetime.now(timezone.utc),
         )
-        msg = await channel.send(embed=embed)
+        msg = await channel.send(embed=embed, silent=True)
         live_state["message_id"] = msg.id
         save_state(state)
+
+        try:
+            await msg.pin(reason="Live-статус выбросов и бури")
+        except discord.Forbidden:
+            print(
+                "[live] Нет права Manage Messages для закрепления карточки",
+                flush=True,
+            )
+        except Exception as exc:
+            print(
+                f"[live] Не удалось закрепить карточку: {type(exc).__name__}: {exc}",
+                flush=True,
+            )
+
         return msg
     except Exception as exc:
-        print(f"[live] Не удалось создать карточку: {type(exc).__name__}: {exc}", flush=True)
+        print(
+            f"[live] Не удалось создать карточку: {type(exc).__name__}: {exc}",
+            flush=True,
+        )
         return None
 
 
@@ -187,7 +215,9 @@ async def sync_live_card(
     now_ts = asyncio.get_running_loop().time()
 
     changed = signature != live_state.get("last_signature")
-    stale_refresh = (now_ts - float(live_state.get("last_edit_ts", 0.0))) >= LIVE_REFRESH_SECONDS
+    stale_refresh = (
+        now_ts - float(live_state.get("last_edit_ts", 0.0))
+    ) >= LIVE_REFRESH_SECONDS
 
     if not changed and not stale_refresh:
         return
