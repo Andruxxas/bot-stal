@@ -43,8 +43,10 @@ class Config:
     channel_id: int
     emission_url: str
     snowstorm_url: str
+    snowstorm_fallback_url: str
     data_dir: Path
     poll_interval: int
+    snowstorm_poll_interval: int
     emission_timeout: float
     snowstorm_timeout: float
     max_retries: int
@@ -63,13 +65,18 @@ class Config:
     @classmethod
     def from_env(cls) -> "Config":
         data_dir = Path(os.getenv("DATA_DIR", "/app/data"))
+        poll_interval = max(5, int(os.getenv("POLL_INTERVAL", "15")))
         return cls(
             token=os.getenv("DISCORD_TOKEN", "").strip(),
             channel_id=int(os.getenv("CHANNEL_ID", "0")),
             emission_url=_clean_url("SOURCE_URL"),
             snowstorm_url=_clean_url("SNOWSTORM_URL"),
+            snowstorm_fallback_url=_clean_url("SNOWSTORM_FALLBACK_URL"),
             data_dir=data_dir,
-            poll_interval=max(5, int(os.getenv("POLL_INTERVAL", "15"))),
+            poll_interval=poll_interval,
+            snowstorm_poll_interval=max(
+                poll_interval, int(os.getenv("SNOWSTORM_POLL_SEC", "30"))
+            ),
             emission_timeout=max(10.0, float(os.getenv("EMISSION_TIMEOUT_SEC", "40"))),
             snowstorm_timeout=max(5.0, float(os.getenv("SNOWSTORM_TIMEOUT_SEC", "20"))),
             max_retries=max(0, int(os.getenv("FETCH_RETRIES", "2"))),
@@ -206,9 +213,9 @@ class StateStore:
             os.fsync(fh.fileno())
         os.replace(tmp, self.path)
 
-    async def save(self) -> None:
-        async with self.lock:
-            await asyncio.to_thread(self.save_sync)
+
+class HttpForbiddenError(RuntimeError):
+    pass
 
 
 class TelemetryClient:
@@ -216,6 +223,7 @@ class TelemetryClient:
         self.config = config
         self.session: aiohttp.ClientSession | None = None
         self._error_streaks: dict[str, int] = {}
+        self._cooldown_until: dict[str, float] = {}
 
     async def start(self) -> None:
         headers = {
@@ -224,11 +232,9 @@ class TelemetryClient:
                 "AppleWebKit/537.36 (KHTML, like Gecko) "
                 "Chrome/131.0.0.0 Safari/537.36"
             ),
-            "Referer": "https://lunar-zone.ru/snowstorm/tracking",
-            "Origin": "https://lunar-zone.ru",
+            "Referer": "https://lunar-zone.ru/",
             "Accept": "application/json, text/plain, */*",
             "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
-            "Connection": "keep-alive",
         }
         connector = aiohttp.TCPConnector(limit=10, ttl_dns_cache=300)
         self.session = aiohttp.ClientSession(headers=headers, connector=connector)
@@ -237,43 +243,85 @@ class TelemetryClient:
         if self.session and not self.session.closed:
             await self.session.close()
 
+    def is_in_cooldown(self, name: str) -> bool:
+        loop_now = asyncio.get_running_loop().time()
+        return loop_now < self._cooldown_until.get(name, 0.0)
+
+    async def _request_once(
+        self, url: str, timeout_sec: float, extra_headers: dict[str, str] | None = None
+    ) -> Any:
+        assert self.session is not None
+        timeout = aiohttp.ClientTimeout(
+            total=timeout_sec, connect=10.0, sock_read=timeout_sec
+        )
+        async with self.session.get(url, timeout=timeout, headers=extra_headers) as resp:
+            text = await resp.text()
+            if resp.status == 403:
+                raise HttpForbiddenError(f"HTTP 403 Forbidden для {url}")
+            if resp.status >= 400:
+                raise RuntimeError(
+                    f"HTTP {resp.status} (CF-RAY={resp.headers.get('CF-RAY', '')}): {text[:160]!r}"
+                )
+            return json.loads(text)
+
     async def fetch_json(
-        self, name: str, url: str, timeout_sec: float
+        self,
+        name: str,
+        url: str,
+        timeout_sec: float,
+        fallback_url: str = "",
     ) -> Any:
         if self.session is None:
             raise RuntimeError("HTTP-сессия не инициализирована")
 
+        loop_now = asyncio.get_running_loop().time()
+        if loop_now < self._cooldown_until.get(name, 0.0):
+            raise RuntimeError(f"{name} на паузе после блокировки")
+
         last_exc: Exception | None = None
-        for attempt in range(self.config.max_retries + 1):
-            try:
-                timeout = aiohttp.ClientTimeout(
-                    total=timeout_sec, connect=10.0, sock_read=timeout_sec
-                )
-                async with self.session.get(url, timeout=timeout) as resp:
-                    text = await resp.text()
-                    if resp.status >= 400:
-                        raise RuntimeError(
-                            f"HTTP {resp.status} (CF-RAY={resp.headers.get('CF-RAY', '')}): {text[:160]!r}"
-                        )
-                    payload = json.loads(text)
+        urls = [u for u in (url, fallback_url) if u]
+
+        for target_url in urls:
+            for attempt in range(self.config.max_retries + 1):
+                try:
+                    extra = (
+                        {"User-Agent": "curl/8.5.0", "Referer": None}
+                        if attempt == 1
+                        else None
+                    )
+                    payload = await self._request_once(target_url, timeout_sec, extra)
                     if self._error_streaks.get(name, 0) > 0:
                         print(
                             f"[{name}] Связь восстановлена после {self._error_streaks[name]} ошибок",
                             flush=True,
                         )
                         self._error_streaks[name] = 0
+                    self._cooldown_until.pop(name, None)
                     return payload
-            except Exception as exc:
-                last_exc = exc
-                if attempt < self.config.max_retries:
-                    delay = (1.5 * (2**attempt)) + random.uniform(0.1, 0.7)
-                    await asyncio.sleep(delay)
+                except HttpForbiddenError as exc:
+                    last_exc = exc
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    if attempt < self.config.max_retries:
+                        delay = (1.5 * (2**attempt)) + random.uniform(0.1, 0.7)
+                        await asyncio.sleep(delay)
 
         streak = self._error_streaks.get(name, 0) + 1
         self._error_streaks[name] = streak
-        if streak == 1 or streak % 12 == 0:
+
+        if isinstance(last_exc, HttpForbiddenError):
+            cooldown = min(300.0, 60.0 * (2 ** min(streak - 1, 2)))
+            self._cooldown_until[name] = loop_now + cooldown
+            if streak == 1 or streak % 5 == 0:
+                print(
+                    f"[{name}] 403 Forbidden — пауза {int(cooldown)}с (подряд {streak})",
+                    flush=True,
+                )
+        elif streak == 1 or streak % 12 == 0:
             detail = f"{type(last_exc).__name__}: {last_exc}" if last_exc else "unknown"
             print(f"[{name}] Ошибка опроса (подряд {streak}): {detail}", flush=True)
+
         raise last_exc or RuntimeError("Неизвестная ошибка запроса")
 
 
@@ -318,7 +366,11 @@ def parse_snowstorm_ru(payload: Any) -> dict[str, Any] | None:
     if not isinstance(payload, dict):
         return None
     regions = payload.get("regions")
-    src = regions.get("RU") if isinstance(regions, dict) and isinstance(regions.get("RU"), dict) else payload
+    src = (
+        regions.get("RU")
+        if isinstance(regions, dict) and isinstance(regions.get("RU"), dict)
+        else payload
+    )
     if not isinstance(src, dict):
         return None
     return {
@@ -460,7 +512,13 @@ class LiveCardManager:
         return await self._create_card(channel, embed)
 
     def _compute_emission_phase(
-        self, now: datetime, start: datetime | None, end: datetime | None, em: dict[str, Any], api_phase: str | None, is_active: bool
+        self,
+        now: datetime,
+        start: datetime | None,
+        end: datetime | None,
+        em: dict[str, Any],
+        api_phase: str | None,
+        is_active: bool,
     ) -> tuple[str, discord.Color]:
         loot_since = parse_dt(em.get("loot_since"))
         loot_window = timedelta(minutes=self.config.loot_window_min)
@@ -485,12 +543,18 @@ class LiveCardManager:
             return "Опасно", discord.Color.orange()
         if elapsed < timedelta(minutes=8):
             return "Смертельно", discord.Color.red()
-        if not em.get("sent_end") and (is_active or (end and now >= end and now < end + loot_window)):
+        if not em.get("sent_end") and (
+            is_active or (end and now >= end and now < end + loot_window)
+        ):
             return "Можно лутать", discord.Color.green()
         return "Выброс закончился, можно передохнуть", discord.Color.blurple()
 
     def _compute_expected_window(
-        self, now: datetime, api_next: datetime | None, last_start: datetime | None, last_end: datetime | None
+        self,
+        now: datetime,
+        api_next: datetime | None,
+        last_start: datetime | None,
+        last_end: datetime | None,
     ) -> tuple[datetime | None, datetime | None]:
         if api_next is not None and api_next > now - timedelta(minutes=15):
             return api_next - timedelta(minutes=10), api_next + timedelta(minutes=20)
@@ -499,7 +563,13 @@ class LiveCardManager:
             return None, None
         win_start = base + timedelta(minutes=self.config.emission_window_start_min)
         win_end = base + timedelta(minutes=self.config.emission_window_end_min)
-        step = timedelta(minutes=max(self.config.emission_window_end_min, self.config.emission_interval_min, 60))
+        step = timedelta(
+            minutes=max(
+                self.config.emission_window_end_min,
+                self.config.emission_interval_min,
+                60,
+            )
+        )
         while win_end < now - timedelta(minutes=15):
             win_start += step
             win_end += step
@@ -516,7 +586,12 @@ class LiveCardManager:
             em_end = parse_dt(snapshot.get("emission_end")) or parse_dt(em.get("last_end"))
             em_next = parse_dt(snapshot.get("emission_next_start")) or parse_dt(em.get("next_start"))
             em_phase, em_color = self._compute_emission_phase(
-                now, em_start, em_end, em, snapshot.get("emission_api_phase"), bool(snapshot.get("emission_active"))
+                now,
+                em_start,
+                em_end,
+                em,
+                snapshot.get("emission_api_phase"),
+                bool(snapshot.get("emission_active")),
             )
             exp_from, exp_to = self._compute_expected_window(now, em_next, em_start, em_end)
 
@@ -525,10 +600,14 @@ class LiveCardManager:
             storm_active = bool(snapshot.get("storm_active"))
             storm_status = "Идёт" if storm_active else "Бури нет"
 
+            notes: list[str] = []
             em_last_ok = parse_dt(em.get("last_ok_ts"))
-            stale_note = ""
             if em_last_ok and (now - em_last_ok) > timedelta(minutes=self.config.stale_telemetry_minutes):
-                stale_note = f" • API выброса лагает (ok {fmt_discord_ts(em_last_ok, 'R')})"
+                notes.append(f"выброс ок {fmt_discord_ts(em_last_ok, 'R')}")
+            storm_last_ok = parse_dt(storm.get("last_ok_ts"))
+            if storm_last_ok and (now - storm_last_ok) > timedelta(minutes=self.config.stale_telemetry_minutes):
+                notes.append(f"буря ок {fmt_discord_ts(storm_last_ok, 'R')}")
+            stale_note = f" • {' / '.join(notes)}" if notes else ""
 
             view = {
                 "em_phase": em_phase,
@@ -549,7 +628,11 @@ class LiveCardManager:
             if not changed and not stale_refresh and not needs_reanchor:
                 return
 
-            expected_line = f"{fmt_msk_hm(exp_from)}–{fmt_msk_hm(exp_to)} МСК" if (exp_from and exp_to) else "—"
+            expected_line = (
+                f"{fmt_msk_hm(exp_from)}–{fmt_msk_hm(exp_to)} МСК"
+                if (exp_from and exp_to)
+                else "—"
+            )
             embed = discord.Embed(
                 title="📡 505 • Зона RU — Live-статус",
                 color=discord.Color.teal() if storm_active else em_color,
@@ -573,7 +656,9 @@ class LiveCardManager:
                 ),
                 inline=False,
             )
-            embed.set_footer(text=f"Окно выброса: +2–4 ч от конца прошлого • алерты в ленте{stale_note}")
+            embed.set_footer(
+                text=f"Окно выброса: +2–4 ч от конца прошлого • алерты в ленте{stale_note}"
+            )
 
             msg = await self._get_or_create_card(channel, embed)
             if msg is None:
@@ -610,7 +695,10 @@ class BotApp:
         self.client.event(self.on_message)
 
     async def on_message(self, message: discord.Message) -> None:
-        if message.channel.id == self.config.channel_id and message.type == discord.MessageType.pins_add:
+        if (
+            message.channel.id == self.config.channel_id
+            and message.type == discord.MessageType.pins_add
+        ):
             try:
                 await message.delete()
             except Exception as exc:
@@ -622,7 +710,9 @@ class BotApp:
             self._tasks_started = True
             self.client.loop.create_task(self.watcher_loop())
 
-    async def step_emission(self, channel: discord.abc.Messageable, payload: Any, now: datetime) -> None:
+    async def step_emission(
+        self, channel: discord.abc.Messageable, payload: Any, now: datetime
+    ) -> None:
         parsed = parse_emission(payload)
         if parsed is None:
             return
@@ -684,7 +774,10 @@ class BotApp:
 
                 loot_since = parse_dt(em.get("loot_since"))
                 entered_loot = (parsed["api_phase"] or "").strip().lower() in {
-                    "loot", "можно лутать", "aftermath", "cooldown"
+                    "loot",
+                    "можно лутать",
+                    "aftermath",
+                    "cooldown",
                 } or (end is not None and now >= end and now < end + loot_window)
 
                 if loot_since is None and entered_loot and not em.get("sent_end"):
@@ -697,7 +790,12 @@ class BotApp:
                     await asyncio.to_thread(self.store.save_sync)
                     alerts.append("🏃 **Бегом за артефактами**")
 
-                if loot_since is not None and not em.get("sent_loot_20m") and not em.get("sent_end") and now >= loot_since + loot_reminder:
+                if (
+                    loot_since is not None
+                    and not em.get("sent_loot_20m")
+                    and not em.get("sent_end")
+                    and now >= loot_since + loot_reminder
+                ):
                     em["sent_loot_20m"] = True
                     await asyncio.to_thread(self.store.save_sync)
                     alerts.append("⏱️ **20 минут с начала окна лута**")
@@ -716,7 +814,9 @@ class BotApp:
             await self.cards.send_alert(channel, text)
         await self.cards.sync(channel, self.snapshot)
 
-    async def step_snowstorm(self, channel: discord.abc.Messageable, payload: Any, now: datetime) -> None:
+    async def step_snowstorm(
+        self, channel: discord.abc.Messageable, payload: Any, now: datetime
+    ) -> None:
         parsed = parse_snowstorm_ru(payload)
         if parsed is None:
             return
@@ -771,44 +871,78 @@ class BotApp:
                         storm["history_starts"].append(start_iso)
                         storm["history_starts"] = storm["history_starts"][-25:]
                         await asyncio.to_thread(self.store.save_sync)
-                        alerts.append(f"❄️ **Снежная буря началась.** (время начала: {fmt_msk_hms(effective_start)} МСК)")
-                    elif prev_start is not None and effective_start > prev_start and (effective_start - prev_start) < jitter:
+                        alerts.append(
+                            f"❄️ **Снежная буря началась.** (время начала: {fmt_msk_hms(effective_start)} МСК)"
+                        )
+                    elif (
+                        prev_start is not None
+                        and effective_start > prev_start
+                        and (effective_start - prev_start) < jitter
+                    ):
                         storm["last_start"] = start_iso
                         await asyncio.to_thread(self.store.save_sync)
 
                 timer_since = parse_dt(storm.get("storm_timer_since"))
-                if timer_since is not None and not storm.get("sent_20m") and not storm.get("sent_end") and now >= timer_since + reminder:
+                if (
+                    timer_since is not None
+                    and not storm.get("sent_20m")
+                    and not storm.get("sent_end")
+                    and now >= timer_since + reminder
+                ):
                     storm["sent_20m"] = True
                     await asyncio.to_thread(self.store.save_sync)
                     alerts.append("⏳ **До конца снежной бури осталось ~10 минут.**")
 
-                if last_end is not None and end_iso != storm.get("last_end") and not storm.get("sent_end") and (effective_start is None or last_end >= effective_start):
+                if (
+                    last_end is not None
+                    and end_iso != storm.get("last_end")
+                    and not storm.get("sent_end")
+                    and (effective_start is None or last_end >= effective_start)
+                ):
                     storm["last_end"] = end_iso
                     storm["storm_timer_since"] = None
                     storm["sent_end"] = True
                     await asyncio.to_thread(self.store.save_sync)
-                    alerts.append(f"✅ **Снежная буря закончилась.** (окончание: {fmt_msk_hms(last_end)} МСК)")
+                    alerts.append(
+                        f"✅ **Снежная буря закончилась.** (окончание: {fmt_msk_hms(last_end)} МСК)"
+                    )
 
         for text in alerts:
             await self.cards.send_alert(channel, text)
         await self.cards.sync(channel, self.snapshot)
 
-    async def _poll_loop(self, name: str, url: str, timeout: float, step_fn: Any, initial_delay: float = 0.0) -> None:
+    async def _poll_loop(
+        self,
+        name: str,
+        url: str,
+        interval: int,
+        timeout: float,
+        step_fn: Any,
+        fallback_url: str = "",
+        initial_delay: float = 0.0,
+    ) -> None:
         if not url:
             print(f"[{name}] URL не задан — опрос выключен", flush=True)
             return
-        print(f"[{name}] Опрос запущен: {url} (интервал {self.config.poll_interval}с, таймаут {timeout}с)", flush=True)
+        print(
+            f"[{name}] Опрос запущен: {url} (интервал {interval}с, таймаут {timeout}с)",
+            flush=True,
+        )
         if initial_delay > 0:
             await asyncio.sleep(initial_delay)
 
-        channel = self.client.get_channel(self.config.channel_id) or await self.client.fetch_channel(self.config.channel_id)
+        channel = self.client.get_channel(self.config.channel_id) or await self.client.fetch_channel(
+            self.config.channel_id
+        )
         while not self.client.is_closed() and not self._stop_event.is_set():
             try:
-                payload = await self.telemetry.fetch_json(name, url, timeout)
+                payload = await self.telemetry.fetch_json(
+                    name, url, timeout, fallback_url=fallback_url
+                )
                 await step_fn(channel, payload, datetime.now(timezone.utc))
             except Exception:
                 await self.cards.sync(channel, self.snapshot)
-            await asyncio.sleep(self.config.poll_interval)
+            await asyncio.sleep(interval)
 
     async def watcher_loop(self) -> None:
         await self.client.wait_until_ready()
@@ -826,8 +960,23 @@ class BotApp:
         await self.telemetry.start()
         try:
             await asyncio.gather(
-                self._poll_loop("emission", self.config.emission_url, self.config.emission_timeout, self.step_emission, 0.0),
-                self._poll_loop("snowstorm", self.config.snowstorm_url, self.config.snowstorm_timeout, self.step_snowstorm, 2.0),
+                self._poll_loop(
+                    "emission",
+                    self.config.emission_url,
+                    self.config.poll_interval,
+                    self.config.emission_timeout,
+                    self.step_emission,
+                    initial_delay=0.0,
+                ),
+                self._poll_loop(
+                    "snowstorm",
+                    self.config.snowstorm_url,
+                    self.config.snowstorm_poll_interval,
+                    self.config.snowstorm_timeout,
+                    self.step_snowstorm,
+                    fallback_url=self.config.snowstorm_fallback_url,
+                    initial_delay=2.0,
+                ),
             )
         finally:
             await self.telemetry.close()
