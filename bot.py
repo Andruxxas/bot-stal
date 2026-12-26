@@ -23,6 +23,7 @@ POLL_INTERVAL = int(os.getenv("POLL_INTERVAL", "15"))
 
 STATE_FILE = Path("state.json")
 MSK = timezone(timedelta(hours=3))
+SNOWSTORM_JITTER_THRESHOLD = timedelta(minutes=3)
 
 intents = discord.Intents.default()
 client = discord.Client(intents=intents)
@@ -220,21 +221,33 @@ async def snowstorm_loop(
                         flush=True,
                     )
                 else:
-                    # 1. Начало снежной бури
-                    if (
-                        effective_start is not None
-                        and start_iso != storm_state.get("last_start")
-                    ):
-                        storm_state["last_start"] = start_iso
-                        storm_state["sent_20m"] = False
-                        storm_state["sent_end"] = False
-                        save_state(state)
-                        msk_time = effective_start.astimezone(MSK).strftime("%H:%M:%S")
-                        await channel.send(
-                            f"❄️ **Снежная буря началась.** (время начала: {msk_time} МСК)"
-                        )
+                    prev_start = parse_dt(storm_state.get("last_start"))
+                    is_real_new_start = False
 
-                    # 2. 20-я минута снежной бури
+                    if effective_start is not None and start_iso != storm_state.get("last_start"):
+                        if prev_start is None:
+                            is_real_new_start = True
+                        else:
+                            delta = abs((effective_start - prev_start).total_seconds())
+                            is_real_new_start = delta >= SNOWSTORM_JITTER_THRESHOLD.total_seconds()
+
+                        storm_state["last_start"] = start_iso
+
+                        if is_real_new_start:
+                            storm_state["sent_20m"] = False
+                            storm_state["sent_end"] = False
+                            save_state(state)
+                            msk_time = effective_start.astimezone(MSK).strftime("%H:%M:%S")
+                            await channel.send(
+                                f"❄️ **Снежная буря началась.** (время начала: {msk_time} МСК)"
+                            )
+                        else:
+                            save_state(state)
+                            print(
+                                f"[snowstorm] Игнор мелкого сдвига старта: {prev_start.isoformat()} -> {start_iso}",
+                                flush=True,
+                            )
+
                     if (
                         effective_start is not None
                         and not storm_state.get("sent_20m")
@@ -244,7 +257,6 @@ async def snowstorm_loop(
                         save_state(state)
                         await channel.send("⏱️ **20-я минута снежной бури.**")
 
-                    # 3. Окончание снежной бури
                     if (
                         last_end is not None
                         and end_iso != storm_state.get("last_end")
