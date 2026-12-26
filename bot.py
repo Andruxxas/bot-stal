@@ -156,22 +156,4 @@ def format_discord_ts(dt: datetime | None, style: str = "R") -> str:
 
 def compute_emission_phase(
     now: datetime, start: datetime | None, end: datetime | None
-) -> tuple[str, discord.Color]:
-    if start is None:
-        return "Безопасно", discord.Color.blurple()
-
-    elapsed = now - start
-    if elapsed < timedelta(minutes=0):
-        return "Безопасно", discord.Color.blurple()
-
-    if elapsed < timedelta(seconds=45):
-        return "Начало", discord.Color.gold()
-    if elapsed < timedelta(minutes=2):
-        return "Опасно", discord.Color.orange()
-    if elapsed < timedelta(minutes=4):
-        return "Смертельно", discord.Color.red()
-
-    if end is not None and now <= end + timedelta(minutes=15):
-        return "Можно лутать", discord.Color.green()
-    if elapsed < timedelta(minutes=20):
-        return "Можно лутать", discord.Color.green
+) -> tuple
