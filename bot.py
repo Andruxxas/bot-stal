@@ -166,14 +166,10 @@ def format_msk_hm(dt: datetime | None) -> str:
     return dt.astimezone(MSK).strftime("%H:%M")
 
 
-def format_window_msk(start: datetime | None, end: datetime | None) -> str:
-    if start is None and end is None:
+def format_single_msk(dt: datetime | None) -> str:
+    if dt is None:
         return "—"
-    start_s = format_msk_hm(start)
-    end_s = format_msk_hm(end)
-    if start is not None and end is not None and end >= start:
-        return f"{start_s}–{end_s} МСК"
-    return f"{start_s} МСК"
+    return f"{format_msk_hm(dt)} МСК"
 
 
 def format_discord_ts(dt: datetime | None, style: str = "R") -> str:
@@ -210,7 +206,6 @@ def compute_emission_phase(
     loot_since = parse_dt(em_state.get("loot_since"))
     loot_window = timedelta(minutes=LOOT_WINDOW_MIN)
 
-    # Защита от протухшего loot_since после рестарта или долгого простоя
     if loot_since is not None and now >= loot_since + loot_window:
         em_state["loot_since"] = None
         loot_since = None
@@ -421,7 +416,6 @@ async def sync_live_card(
     view_model = {
         "em_phase": em_phase,
         "em_start": em_start.isoformat() if em_start else None,
-        "em_end": em_end.isoformat() if em_end else None,
         "exp_from": exp_from.isoformat() if exp_from else None,
         "exp_to": exp_to.isoformat() if exp_to else None,
         "is_approx": is_approx,
@@ -460,7 +454,7 @@ async def sync_live_card(
         name="☢️ Выброс",
         value=(
             f"**Статус:** {em_phase}\n"
-            f"**Последний выброс:** {format_window_msk(em_start, em_end)} ({format_discord_ts(em_start, 'R')})\n"
+            f"**Последний выброс:** {format_single_msk(em_start)} ({format_discord_ts(em_start, 'R')})\n"
             f"**Ожидается:** {expected_line}"
         ),
         inline=False,
@@ -470,7 +464,7 @@ async def sync_live_card(
         name="❄️ Снежная буря",
         value=(
             f"**Статус:** {storm_status}\n"
-            f"**Последняя буря:** {format_window_msk(storm_start, storm_end)} ({format_discord_ts(storm_end or storm_start, 'R')})\n"
+            f"**Последняя буря:** {format_single_msk(storm_start)} ({format_discord_ts(storm_end or storm_start, 'R')})\n"
             f"**Интервал:** между бурями 70–71 минута"
         ),
         inline=False,
@@ -606,7 +600,11 @@ async def emission_loop(
                         )
                     )
                     if loot_since is None and entered_loot and not em_state.get("sent_end"):
-                        loot_since = prev_end if (prev_end is not None and now >= prev_end) else now
+                        loot_since = (
+                            prev_end
+                            if (prev_end is not None and now >= prev_end)
+                            else now
+                        )
                         em_state["loot_since"] = loot_since.isoformat()
                         save_state(state)
 
@@ -694,138 +692,4 @@ async def snowstorm_loop(
 
                 snapshot["storm_start"] = start_iso
                 snapshot["storm_end"] = end_iso
-                snapshot["storm_active"] = active_start is not None
-
-                if not storm_state.get("initialized"):
-                    storm_state["initialized"] = True
-                    storm_state["last_start"] = start_iso
-                    storm_state["last_end"] = end_iso
-                    storm_state["sent_20m"] = True
-                    storm_state["sent_end"] = True
-                    save_state(state)
-                    print(
-                        f"[snowstorm] Инициализация RU: start={start_iso}, end={end_iso}",
-                        flush=True,
-                    )
-                else:
-                    prev_start = parse_dt(storm_state.get("last_start"))
-                    is_real_new_start = False
-
-                    if effective_start is not None and start_iso != storm_state.get(
-                        "last_start"
-                    ):
-                        if prev_start is None:
-                            is_real_new_start = True
-                        else:
-                            delta = abs((effective_start - prev_start).total_seconds())
-                            is_real_new_start = (
-                                delta >= SNOWSTORM_JITTER_THRESHOLD.total_seconds()
-                            )
-
-                        storm_state["last_start"] = start_iso
-
-                        if is_real_new_start:
-                            storm_state["sent_20m"] = False
-                            storm_state["sent_end"] = False
-                            save_state(state)
-                            msk_time = effective_start.astimezone(MSK).strftime("%H:%M:%S")
-                            await send_feed_alert(
-                                channel,
-                                state,
-                                f"❄️ **Снежная буря началась.** (время начала: {msk_time} МСК)",
-                            )
-                        else:
-                            save_state(state)
-                            print(
-                                f"[snowstorm] Игнор мелкого сдвига старта: {prev_start.isoformat()} -> {start_iso}",
-                                flush=True,
-                            )
-
-                    if (
-                        effective_start is not None
-                        and not storm_state.get("sent_20m")
-                        and now >= effective_start + timedelta(minutes=20)
-                    ):
-                        storm_state["sent_20m"] = True
-                        save_state(state)
-                        await send_feed_alert(
-                            channel,
-                            state,
-                            "⏳ **До конца снежной бури осталось ~10 минут.**",
-                        )
-
-                    if (
-                        last_end is not None
-                        and end_iso != storm_state.get("last_end")
-                        and not storm_state.get("sent_end")
-                        and (effective_start is None or last_end >= effective_start)
-                    ):
-                        storm_state["last_end"] = end_iso
-                        storm_state["sent_end"] = True
-                        save_state(state)
-                        msk_end = last_end.astimezone(MSK).strftime("%H:%M:%S")
-                        await send_feed_alert(
-                            channel,
-                            state,
-                            f"✅ **Снежная буря закончилась.** (окончание: {msk_end} МСК)",
-                        )
-
-                await sync_live_card(channel, state, snapshot)
-        except Exception as exc:
-            print(
-                f"[snowstorm] Ошибка опроса: {type(exc).__name__}: {exc}", flush=True
-            )
-
-        await asyncio.sleep(POLL_INTERVAL)
-
-
-async def watcher_loop() -> None:
-    await client.wait_until_ready()
-    channel = client.get_channel(CHANNEL_ID) or await client.fetch_channel(CHANNEL_ID)
-    state = load_state()
-
-    snapshot = {
-        "emission_start": state["emission"].get("last_start"),
-        "emission_end": state["emission"].get("last_end"),
-        "emission_next_start": state["emission"].get("next_start"),
-        "emission_api_phase": None,
-        "emission_active": False,
-        "storm_start": state["snowstorm"].get("last_start"),
-        "storm_end": state["snowstorm"].get("last_end"),
-        "storm_active": False,
-    }
-
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/131.0.0.0 Safari/537.36"
-        ),
-        "Referer": "https://lunar-zone.ru/snowstorm/tracking",
-        "Origin": "https://lunar-zone.ru",
-        "Accept": "application/json, text/plain, */*",
-        "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
-        "Sec-Fetch-Dest": "empty",
-        "Sec-Fetch-Mode": "cors",
-        "Sec-Fetch-Site": "same-origin",
-    }
-
-    async with aiohttp.ClientSession(headers=headers) as session:
-        await asyncio.gather(
-            emission_loop(session, channel, state, snapshot),
-            snowstorm_loop(session, channel, state, snapshot),
-        )
-
-
-@client.event
-async def on_ready() -> None:
-    print(f"Бот запущен как {client.user} (ID: {client.user.id})", flush=True)
-    if not getattr(client, "_watcher_started", False):
-        client._watcher_started = True
-        client.loop.create_task(watcher_loop())
-
-
-if not TOKEN or not CHANNEL_ID:
-    raise RuntimeError("Не заданы DISCORD_TOKEN или CHANNEL_ID.")
-
-client.run(TOKEN)
+                snapshot["storm_active"]
