@@ -33,8 +33,8 @@ def save_state(state: dict) -> None:
 
 def parse_emission(payload: object) -> tuple[bool, datetime | None]:
     """
-    Преобразует ответ сайта/API в (идёт_ли_выброс, время_старта_в_UTC).
-    Замени этот блок под реальный JSON/ответ выбранного источника Stalzone.
+    Временный разбор ответа API.
+    После того как увидим [watcher] Sample JSON в логах, подгоним под реальные ключи.
     """
     if not isinstance(payload, dict):
         return False, None
@@ -43,16 +43,10 @@ def parse_emission(payload: object) -> tuple[bool, datetime | None]:
     raw_start = payload.get("started_at")
     started_at = None
     if raw_start:
-        started_at = datetime.fromisoformat(str(raw_start).replace("Z", "+00:00")).astimezone(timezone.utc)
+        started_at = datetime.fromisoformat(
+            str(raw_start).replace("Z", "+00:00")
+        ).astimezone(timezone.utc)
     return active, started_at
-
-
-async def fetch_emission(session: aiohttp.ClientSession) -> tuple[bool, datetime | None]:
-    headers = {"User-Agent": "Mozilla/5.0"}
-    async with session.get(SOURCE_URL, headers=headers, timeout=aiohttp.ClientTimeout(total=10)) as resp:
-        resp.raise_for_status()
-        data = await resp.json(content_type=None)
-        return parse_emission(data)
 
 
 async def watcher_loop() -> None:
@@ -61,13 +55,32 @@ async def watcher_loop() -> None:
     state = load_state()
 
     if not SOURCE_URL:
-        print("[watcher] SOURCE_URL не задан — бот в сети, опрос остановлен.")
+        print("[watcher] SOURCE_URL не задан — опрос выключен", flush=True)
         return
 
-    async with aiohttp.ClientSession() as session:
+    print(f"[watcher] Опрос запущен: {SOURCE_URL} (каждые {POLL_INTERVAL}с)", flush=True)
+    logged_sample = False
+
+    headers = {
+        "User-Agent": "Mozilla/5.0",
+        "Referer": "https://lunar-zone.ru/emissions/tracking",
+        "Accept": "application/json, text/plain, */*",
+    }
+
+    async with aiohttp.ClientSession(headers=headers) as session:
         while not client.is_closed():
             try:
-                is_active, site_start = await fetch_emission(session)
+                async with session.get(
+                    SOURCE_URL, timeout=aiohttp.ClientTimeout(total=10)
+                ) as resp:
+                    resp.raise_for_status()
+                    data = await resp.json(content_type=None)
+
+                if not logged_sample:
+                    print(f"[watcher] Sample JSON: {data}", flush=True)
+                    logged_sample = True
+
+                is_active, site_start = parse_emission(data)
                 now = datetime.now(timezone.utc)
 
                 started_raw = state.get("started_at")
@@ -87,7 +100,9 @@ async def watcher_loop() -> None:
 
                 # 2. 20-я минута выброса
                 elif is_active and started_at is not None:
-                    if not state.get("sent_20m") and now >= started_at + timedelta(minutes=20):
+                    if not state.get("sent_20m") and now >= started_at + timedelta(
+                        minutes=20
+                    ):
                         state["sent_20m"] = True
                         save_state(state)
                         await channel.send("⏱️ **20-я минута выброса.**")
@@ -100,14 +115,17 @@ async def watcher_loop() -> None:
                     await channel.send("✅ **Выброс закончился.**")
 
             except Exception as exc:
-                print(f"[watcher] Ошибка опроса: {exc}")
+                print(
+                    f"[watcher] Ошибка опроса: {type(exc).__name__}: {exc}",
+                    flush=True,
+                )
 
             await asyncio.sleep(POLL_INTERVAL)
 
 
 @client.event
 async def on_ready() -> None:
-    print(f"Бот запущен как {client.user} (ID: {client.user.id})")
+    print(f"Бот запущен как {client.user} (ID: {client.user.id})", flush=True)
     if not getattr(client, "_watcher_started", False):
         client._watcher_started = True
         client.loop.create_task(watcher_loop())
