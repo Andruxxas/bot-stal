@@ -49,6 +49,9 @@ def load_state() -> dict:
         {
             "initialized": False,
             "last_start": None,
+            "last_end": None,
+            "sent_20m": False,
+            "sent_end": False,
         },
     )
     return raw
@@ -81,7 +84,9 @@ def parse_emission(payload: object) -> tuple[datetime | None, datetime | None] |
     return parse_dt(data.get("previousStart")), parse_dt(data.get("previousEnd"))
 
 
-def parse_snowstorm_ru(payload: object) -> tuple[datetime | None, datetime | None] | None:
+def parse_snowstorm_ru(
+    payload: object,
+) -> tuple[datetime | None, datetime | None, datetime | None] | None:
     if not isinstance(payload, dict):
         return None
 
@@ -91,7 +96,8 @@ def parse_snowstorm_ru(payload: object) -> tuple[datetime | None, datetime | Non
 
     active_start = parse_dt(source.get("started_at"))
     last_start = parse_dt(source.get("last_started_at"))
-    return active_start, last_start
+    last_end = parse_dt(source.get("last_ended_at"))
+    return active_start, last_start, last_end
 
 
 async def fetch_json(session: aiohttp.ClientSession, url: str) -> object:
@@ -184,6 +190,9 @@ async def snowstorm_loop(
         flush=True,
     )
     storm_state = state["snowstorm"]
+    storm_state.setdefault("last_end", None)
+    storm_state.setdefault("sent_20m", False)
+    storm_state.setdefault("sent_end", False)
 
     while not client.is_closed():
         try:
@@ -192,25 +201,63 @@ async def snowstorm_loop(
             if parsed is None:
                 print(f"[snowstorm] Некорректный ответ API: {data}", flush=True)
             else:
-                active_start, last_start = parsed
+                active_start, last_start, last_end = parsed
                 effective_start = active_start or last_start
+                now = datetime.now(timezone.utc)
+
                 start_iso = effective_start.isoformat() if effective_start else None
+                end_iso = last_end.isoformat() if last_end else None
 
                 if not storm_state.get("initialized"):
                     storm_state["initialized"] = True
                     storm_state["last_start"] = start_iso
+                    storm_state["last_end"] = end_iso
+                    storm_state["sent_20m"] = True
+                    storm_state["sent_end"] = True
                     save_state(state)
-                    print(f"[snowstorm] Инициализация RU: start={start_iso}", flush=True)
-                elif (
-                    effective_start is not None
-                    and start_iso != storm_state.get("last_start")
-                ):
-                    storm_state["last_start"] = start_iso
-                    save_state(state)
-                    msk_time = effective_start.astimezone(MSK).strftime("%H:%M:%S")
-                    await channel.send(
-                        f"❄️ **Снежная буря началась.** (время начала: {msk_time} МСК)"
+                    print(
+                        f"[snowstorm] Инициализация RU: start={start_iso}, end={end_iso}",
+                        flush=True,
                     )
+                else:
+                    # 1. Начало снежной бури
+                    if (
+                        effective_start is not None
+                        and start_iso != storm_state.get("last_start")
+                    ):
+                        storm_state["last_start"] = start_iso
+                        storm_state["sent_20m"] = False
+                        storm_state["sent_end"] = False
+                        save_state(state)
+                        msk_time = effective_start.astimezone(MSK).strftime("%H:%M:%S")
+                        await channel.send(
+                            f"❄️ **Снежная буря началась.** (время начала: {msk_time} МСК)"
+                        )
+
+                    # 2. 20-я минута снежной бури
+                    if (
+                        effective_start is not None
+                        and not storm_state.get("sent_20m")
+                        and now >= effective_start + timedelta(minutes=20)
+                    ):
+                        storm_state["sent_20m"] = True
+                        save_state(state)
+                        await channel.send("⏱️ **20-я минута снежной бури.**")
+
+                    # 3. Окончание снежной бури
+                    if (
+                        last_end is not None
+                        and end_iso != storm_state.get("last_end")
+                        and not storm_state.get("sent_end")
+                        and (effective_start is None or last_end >= effective_start)
+                    ):
+                        storm_state["last_end"] = end_iso
+                        storm_state["sent_end"] = True
+                        save_state(state)
+                        msk_end = last_end.astimezone(MSK).strftime("%H:%M:%S")
+                        await channel.send(
+                            f"✅ **Снежная буря закончилась.** (окончание: {msk_end} МСК)"
+                        )
         except Exception as exc:
             print(
                 f"[snowstorm] Ошибка опроса: {type(exc).__name__}: {exc}", flush=True
