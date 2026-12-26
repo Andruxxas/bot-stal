@@ -24,10 +24,15 @@ LIVE_REFRESH_SECONDS = int(os.getenv("LIVE_REFRESH_SECONDS", "60"))
 DEFAULT_EMISSION_INTERVAL_MIN = int(os.getenv("EMISSION_INTERVAL_MIN", "180"))
 EMISSION_WINDOW_START_MIN = int(os.getenv("EMISSION_WINDOW_START_MIN", "120"))
 EMISSION_WINDOW_END_MIN = int(os.getenv("EMISSION_WINDOW_END_MIN", "240"))
+LOOT_WINDOW_MIN = int(os.getenv("LOOT_WINDOW_MIN", "30"))
+LOOT_REMINDER_MIN = int(os.getenv("LOOT_REMINDER_MIN", "20"))
+PIN_MODE = os.getenv("PIN_MODE", "keep_bottom").strip().lower()
+KEEP_PINNED = os.getenv("KEEP_PINNED", "1").strip() not in {"0", "false", "no"}
 
 STATE_FILE = Path("state.json")
 MSK = timezone(timedelta(hours=3))
 SNOWSTORM_JITTER_THRESHOLD = timedelta(minutes=3)
+NO_MENTIONS = discord.AllowedMentions.none()
 
 intents = discord.Intents.default()
 client = discord.Client(intents=intents)
@@ -46,8 +51,11 @@ def load_state() -> dict:
             "last_start": None,
             "last_end": None,
             "next_start": None,
+            "loot_since": None,
             "history_starts": [],
             "sent_20m": False,
+            "sent_loot": False,
+            "sent_loot_20m": False,
             "sent_end": False,
         },
     )
@@ -67,6 +75,7 @@ def load_state() -> dict:
             "message_id": None,
             "last_signature": None,
             "last_edit_ts": 0.0,
+            "needs_reanchor": False,
         },
     )
     return raw
@@ -194,24 +203,31 @@ def compute_emission_phase(
     now: datetime,
     start: datetime | None,
     end: datetime | None,
+    em_state: dict,
     api_phase: str | None = None,
     is_active: bool = False,
 ) -> tuple[str, discord.Color]:
+    loot_since = parse_dt(em_state.get("loot_since"))
+    loot_window = timedelta(minutes=LOOT_WINDOW_MIN)
+
+    if loot_since is not None:
+        if now < loot_since + loot_window:
+            return "Можно лутать", discord.Color.green()
+        return "Безопасно", discord.Color.blurple()
+
     mapped = map_api_phase(api_phase)
     if mapped is not None:
-        return mapped
+        phase_name, phase_color = mapped
+        if phase_name == "Можно лутать":
+            em_state["loot_since"] = now.isoformat()
+            return "Можно лутать", discord.Color.green()
+        return phase_name, phase_color
 
     if start is None:
         return "Безопасно", discord.Color.blurple()
 
     elapsed = now - start
     if elapsed < timedelta(minutes=0):
-        return "Безопасно", discord.Color.blurple()
-
-    # Если конец выброса уже прошёл — не рисуем «Смертельно» по elapsed от старта.
-    if end is not None and now > end:
-        if now <= end + timedelta(minutes=15):
-            return "Можно лутать", discord.Color.green()
         return "Безопасно", discord.Color.blurple()
 
     if elapsed < timedelta(minutes=3):
@@ -221,7 +237,8 @@ def compute_emission_phase(
     if elapsed < timedelta(minutes=8):
         return "Смертельно", discord.Color.red()
 
-    if is_active or elapsed < timedelta(minutes=20):
+    if is_active or (end is not None and now >= end):
+        em_state["loot_since"] = now.isoformat()
         return "Можно лутать", discord.Color.green()
 
     return "Безопасно", discord.Color.blurple()
@@ -270,20 +287,72 @@ async def fetch_json(session: aiohttp.ClientSession, url: str) -> object:
         return json.loads(text)
 
 
+async def send_feed_alert(
+    channel: discord.abc.Messageable, state: dict, text: str
+) -> None:
+    await channel.send(text, allowed_mentions=NO_MENTIONS)
+    if PIN_MODE == "keep_bottom":
+        state["live_status"]["needs_reanchor"] = True
+        save_state(state)
+
+
+async def ensure_pinned(msg: discord.Message) -> None:
+    if not KEEP_PINNED:
+        return
+    if not getattr(msg, "pinned", False) and hasattr(msg, "pin"):
+        try:
+            await msg.pin(reason="Live-статус выбросов и бури")
+        except discord.Forbidden:
+            print("[live] Нет права Manage Messages для закрепления карточки", flush=True)
+        except Exception:
+            pass
+
+
+async def delete_message_quietly(channel: discord.abc.Messageable, msg_id: int) -> None:
+    try:
+        old = await channel.fetch_message(int(msg_id))
+        await old.delete()
+    except Exception:
+        pass
+
+
+async def create_live_message(
+    channel: discord.abc.Messageable, state: dict, embed: discord.Embed
+) -> discord.Message | None:
+    live_state = state["live_status"]
+    old_id = live_state.get("message_id")
+    try:
+        msg = await channel.send(
+            embed=embed, silent=True, allowed_mentions=NO_MENTIONS
+        )
+        live_state["message_id"] = msg.id
+        live_state["needs_reanchor"] = False
+        save_state(state)
+        await ensure_pinned(msg)
+        if old_id and int(old_id) != msg.id:
+            await delete_message_quietly(channel, int(old_id))
+        return msg
+    except Exception as exc:
+        print(
+            f"[live] Не удалось создать карточку: {type(exc).__name__}: {exc}",
+            flush=True,
+        )
+        return None
+
+
 async def get_or_create_live_message(
-    channel: discord.abc.Messageable, state: dict
+    channel: discord.abc.Messageable, state: dict, embed: discord.Embed
 ) -> discord.Message | None:
     live_state = state["live_status"]
     msg_id = live_state.get("message_id")
 
+    if PIN_MODE == "keep_bottom" and live_state.get("needs_reanchor"):
+        return await create_live_message(channel, state, embed)
+
     if msg_id:
         try:
             msg = await channel.fetch_message(int(msg_id))
-            if not getattr(msg, "pinned", False) and hasattr(msg, "pin"):
-                try:
-                    await msg.pin(reason="Live-статус выбросов и бури")
-                except Exception:
-                    pass
+            await ensure_pinned(msg)
             return msg
         except Exception:
             pass
@@ -296,47 +365,27 @@ async def get_or_create_live_message(
                     if "Live-статус" in title or "505 • Зона RU" in title:
                         live_state["message_id"] = msg.id
                         save_state(state)
-                        if not getattr(msg, "pinned", False) and hasattr(msg, "pin"):
-                            try:
-                                await msg.pin(reason="Live-статус выбросов и бури")
-                            except Exception:
-                                pass
+                        await ensure_pinned(msg)
                         return msg
         except Exception:
             pass
 
-    try:
-        embed = discord.Embed(
-            title="📡 505 • Зона RU — Live-статус",
-            description="Загрузка телеметрии...",
-            color=discord.Color.blurple(),
-            timestamp=datetime.now(timezone.utc),
-        )
-        msg = await channel.send(embed=embed, silent=True)
-        live_state["message_id"] = msg.id
-        save_state(state)
-        try:
-            await msg.pin(reason="Live-статус выбросов и бури")
-        except discord.Forbidden:
-            print("[live] Нет права Manage Messages для закрепления карточки", flush=True)
-        except Exception as exc:
-            print(
-                f"[live] Не удалось закрепить карточку: {type(exc).__name__}: {exc}",
-                flush=True,
-            )
-        return msg
-    except Exception as exc:
-        print(
-            f"[live] Не удалось создать карточку: {type(exc).__name__}: {exc}",
-            flush=True,
-        )
-        return None
+    initial_embed = discord.Embed(
+        title="📡 505 • Зона RU — Live-статус",
+        description="Загрузка телеметрии...",
+        color=discord.Color.blurple(),
+        timestamp=datetime.now(timezone.utc),
+    )
+    return await create_live_message(channel, state, initial_embed)
 
 
 async def sync_live_card(
     channel: discord.abc.Messageable, state: dict, snapshot: dict
 ) -> None:
     now = datetime.now(timezone.utc)
+    em_state = state["emission"]
+    prev_loot_since = em_state.get("loot_since")
+
     em_start = parse_dt(snapshot.get("emission_start"))
     em_end = parse_dt(snapshot.get("emission_end"))
     em_next = parse_dt(snapshot.get("emission_next_start"))
@@ -344,10 +393,18 @@ async def sync_live_card(
     em_active = bool(snapshot.get("emission_active"))
 
     em_phase, em_color = compute_emission_phase(
-        now, em_start, em_end, api_phase=em_api_phase, is_active=em_active
+        now,
+        em_start,
+        em_end,
+        em_state,
+        api_phase=em_api_phase,
+        is_active=em_active,
     )
+    if em_state.get("loot_since") != prev_loot_since:
+        save_state(state)
+
     exp_from, exp_to, is_approx = compute_expected_emission_window(
-        now, state["emission"], em_next, em_start, em_end
+        now, em_state, em_next, em_start, em_end
     )
 
     storm_start = parse_dt(snapshot.get("storm_start"))
@@ -375,12 +432,11 @@ async def sync_live_card(
     stale_refresh = (
         now_ts - float(live_state.get("last_edit_ts", 0.0))
     ) >= LIVE_REFRESH_SECONDS
+    needs_reanchor = PIN_MODE == "keep_bottom" and bool(
+        live_state.get("needs_reanchor")
+    )
 
-    if not changed and not stale_refresh:
-        return
-
-    msg = await get_or_create_live_message(channel, state)
-    if msg is None:
+    if not changed and not stale_refresh and not needs_reanchor:
         return
 
     if exp_from and exp_to:
@@ -418,10 +474,15 @@ async def sync_live_card(
         text="Окно выброса: +2–4 ч от конца прошлого • алерты в ленте"
     )
 
+    msg = await get_or_create_live_message(channel, state, embed)
+    if msg is None:
+        return
+
     try:
-        await msg.edit(embed=embed)
+        await msg.edit(embed=embed, allowed_mentions=NO_MENTIONS)
         live_state["last_signature"] = signature
         live_state["last_edit_ts"] = now_ts
+        live_state["needs_reanchor"] = False
         save_state(state)
     except discord.NotFound:
         live_state["message_id"] = None
@@ -446,6 +507,11 @@ async def emission_loop(
     print(f"[emission] Опрос запущен: {SOURCE_URL} (каждые {POLL_INTERVAL}с)", flush=True)
     em_state = state["emission"]
     em_state.setdefault("history_starts", [])
+    em_state.setdefault("loot_since", None)
+    em_state.setdefault("sent_loot", False)
+    em_state.setdefault("sent_loot_20m", False)
+    loot_reminder = timedelta(minutes=LOOT_REMINDER_MIN)
+    loot_window = timedelta(minutes=LOOT_WINDOW_MIN)
 
     while not client.is_closed():
         try:
@@ -473,6 +539,8 @@ async def emission_loop(
                     em_state["last_start"] = start_iso
                     em_state["last_end"] = end_iso
                     em_state["sent_20m"] = True
+                    em_state["sent_loot"] = True
+                    em_state["sent_loot_20m"] = True
                     em_state["sent_end"] = True
                     if start_iso and start_iso not in em_state["history_starts"]:
                         em_state["history_starts"].append(start_iso)
@@ -493,43 +561,71 @@ async def emission_loop(
 
                     if start_changed:
                         em_state["last_start"] = start_iso
+                        em_state["loot_since"] = None
                         em_state["sent_20m"] = False
+                        em_state["sent_loot"] = False
+                        em_state["sent_loot_20m"] = False
                         em_state["sent_end"] = False
                         if start_iso not in em_state["history_starts"]:
                             em_state["history_starts"].append(start_iso)
                             em_state["history_starts"] = em_state["history_starts"][-15:]
 
-                        if end_changed and (prev_start is None or prev_end >= prev_start):
+                        if end_changed:
                             em_state["last_end"] = end_iso
-                            if now - prev_end > timedelta(minutes=3):
-                                em_state["sent_end"] = True
 
                         save_state(state)
                         print(
                             f"[emission] Новый цикл: start={start_iso}, end={end_iso}",
                             flush=True,
                         )
-                        await channel.send("☢️ **Выброс начался.**")
+                        await send_feed_alert(channel, state, "☢️ **Выброс начался**")
 
-                    if (
-                        prev_start is not None
-                        and not em_state.get("sent_20m")
-                        and now >= prev_start + timedelta(minutes=20)
-                    ):
-                        em_state["sent_20m"] = True
+                    loot_since = parse_dt(em_state.get("loot_since"))
+                    entered_loot = (
+                        (parsed["api_phase"] or "").strip().lower()
+                        in {"loot", "можно лутать", "aftermath", "cooldown"}
+                        or (prev_end is not None and now >= prev_end)
+                    )
+                    if loot_since is None and entered_loot:
+                        loot_since = now
+                        em_state["loot_since"] = loot_since.isoformat()
                         save_state(state)
-                        await channel.send("⏱️ **20-я минута выброса.**")
+
+                    if loot_since is not None and not em_state.get("sent_loot"):
+                        em_state["sent_loot"] = True
+                        save_state(state)
+                        await send_feed_alert(
+                            channel, state, "🏃 **Бегом за артефактами**"
+                        )
 
                     if (
-                        not start_changed
-                        and end_changed
+                        loot_since is not None
+                        and not em_state.get("sent_loot_20m")
                         and not em_state.get("sent_end")
-                        and (prev_start is None or prev_end >= prev_start)
+                        and now >= loot_since + loot_reminder
                     ):
-                        em_state["last_end"] = end_iso
+                        em_state["sent_loot_20m"] = True
+                        save_state(state)
+                        await send_feed_alert(
+                            channel,
+                            state,
+                            "⏱️ **20 минут с начала окна лута**",
+                        )
+
+                    if (
+                        loot_since is not None
+                        and not em_state.get("sent_end")
+                        and now >= loot_since + loot_window
+                    ):
+                        if end_changed:
+                            em_state["last_end"] = end_iso
                         em_state["sent_end"] = True
                         save_state(state)
-                        await channel.send("✅ **Выброс закончился.**")
+                        await send_feed_alert(
+                            channel,
+                            state,
+                            "✅ **Выброс закончился, можно передохнуть**",
+                        )
 
                 await sync_live_card(channel, state, snapshot)
         except Exception as exc:
@@ -613,8 +709,10 @@ async def snowstorm_loop(
                             storm_state["sent_end"] = False
                             save_state(state)
                             msk_time = effective_start.astimezone(MSK).strftime("%H:%M:%S")
-                            await channel.send(
-                                f"❄️ **Снежная буря началась.** (время начала: {msk_time} МСК)"
+                            await send_feed_alert(
+                                channel,
+                                state,
+                                f"❄️ **Снежная буря началась.** (время начала: {msk_time} МСК)",
                             )
                         else:
                             save_state(state)
@@ -630,8 +728,10 @@ async def snowstorm_loop(
                     ):
                         storm_state["sent_20m"] = True
                         save_state(state)
-                        await channel.send(
-                            "⏳ **До конца снежной бури осталось ~10 минут.**"
+                        await send_feed_alert(
+                            channel,
+                            state,
+                            "⏳ **До конца снежной бури осталось ~10 минут.**",
                         )
 
                     if (
@@ -644,8 +744,10 @@ async def snowstorm_loop(
                         storm_state["sent_end"] = True
                         save_state(state)
                         msk_end = last_end.astimezone(MSK).strftime("%H:%M:%S")
-                        await channel.send(
-                            f"✅ **Снежная буря закончилась.** (окончание: {msk_end} МСК)"
+                        await send_feed_alert(
+                            channel,
+                            state,
+                            f"✅ **Снежная буря закончилась.** (окончание: {msk_end} МСК)",
                         )
 
                 await sync_live_card(channel, state, snapshot)
