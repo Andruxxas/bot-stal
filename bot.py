@@ -10,9 +10,11 @@ import discord
 TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
 CHANNEL_ID = int(os.getenv("CHANNEL_ID", "0"))
 SOURCE_URL = os.getenv("SOURCE_URL", "").strip()
+SNOWSTORM_URL = os.getenv("SNOWSTORM_URL", "").strip()
 POLL_INTERVAL = int(os.getenv("POLL_INTERVAL", "15"))
 
 STATE_FILE = Path("state.json")
+MSK = timezone(timedelta(hours=3))
 
 intents = discord.Intents.default()
 client = discord.Client(intents=intents)
@@ -20,14 +22,28 @@ client = discord.Client(intents=intents)
 
 def load_state() -> dict:
     if STATE_FILE.exists():
-        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
-    return {
-        "initialized": False,
-        "last_start": None,
-        "last_end": None,
-        "sent_20m": False,
-        "sent_end": False,
-    }
+        raw = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    else:
+        raw = {}
+
+    raw.setdefault(
+        "emission",
+        {
+            "initialized": False,
+            "last_start": None,
+            "last_end": None,
+            "sent_20m": False,
+            "sent_end": False,
+        },
+    )
+    raw.setdefault(
+        "snowstorm",
+        {
+            "initialized": False,
+            "last_start": None,
+        },
+    )
+    return raw
 
 
 def save_state(state: dict) -> None:
@@ -38,10 +54,12 @@ def save_state(state: dict) -> None:
 
 
 def parse_dt(value: object) -> datetime | None:
-    if not value:
+    if value is None or value is False:
         return None
     if isinstance(value, (int, float)):
-        return datetime.fromtimestamp(value, tz=timezone.utc)
+        # В /web-api/snowstorm/status таймстампы приходят в миллисекундах
+        ts = value / 1000.0 if value > 1e12 else float(value)
+        return datetime.fromtimestamp(ts, tz=timezone.utc)
     return datetime.fromisoformat(str(value).replace("Z", "+00:00")).astimezone(
         timezone.utc
     )
@@ -53,10 +71,142 @@ def parse_emission(payload: object) -> tuple[datetime | None, datetime | None] |
     data = payload.get("data")
     if not isinstance(data, dict):
         return None
+    return parse_dt(data.get("previousStart")), parse_dt(data.get("previousEnd"))
 
-    prev_start = parse_dt(data.get("previousStart"))
-    prev_end = parse_dt(data.get("previousEnd"))
-    return prev_start, prev_end
+
+def parse_snowstorm_ru(payload: object) -> tuple[datetime | None, datetime | None] | None:
+    """
+    Возвращает (active_started_at, last_started_at) для региона RU.
+    """
+    if not isinstance(payload, dict):
+        return None
+
+    regions = payload.get("regions")
+    region_data = regions.get("RU") if isinstance(regions, dict) else None
+    source = region_data if isinstance(region_data, dict) else payload
+
+    active_start = parse_dt(source.get("started_at"))
+    last_start = parse_dt(source.get("last_started_at"))
+    return active_start, last_start
+
+
+async def fetch_json(session: aiohttp.ClientSession, url: str) -> object:
+    async with session.get(url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+        resp.raise_for_status()
+        return await resp.json(content_type=None)
+
+
+async def emission_loop(
+    session: aiohttp.ClientSession, channel: discord.abc.Messageable, state: dict
+) -> None:
+    if not SOURCE_URL:
+        print("[emission] SOURCE_URL не задан — опрос выключен", flush=True)
+        return
+
+    print(f"[emission] Опрос запущен: {SOURCE_URL} (каждые {POLL_INTERVAL}с)", flush=True)
+    em_state = state["emission"]
+
+    while not client.is_closed():
+        try:
+            data = await fetch_json(session, SOURCE_URL)
+            parsed = parse_emission(data)
+            if parsed is None:
+                print(f"[emission] Некорректный ответ API: {data}", flush=True)
+            else:
+                prev_start, prev_end = parsed
+                now = datetime.now(timezone.utc)
+                start_iso = prev_start.isoformat() if prev_start else None
+                end_iso = prev_end.isoformat() if prev_end else None
+
+                if not em_state.get("initialized"):
+                    em_state["initialized"] = True
+                    em_state["last_start"] = start_iso
+                    em_state["last_end"] = end_iso
+                    em_state["sent_20m"] = True
+                    em_state["sent_end"] = True
+                    save_state(state)
+                    print(
+                        f"[emission] Инициализация: start={start_iso}, end={end_iso}",
+                        flush=True,
+                    )
+                else:
+                    if prev_start is not None and start_iso != em_state.get("last_start"):
+                        em_state["last_start"] = start_iso
+                        em_state["sent_20m"] = False
+                        em_state["sent_end"] = False
+                        save_state(state)
+                        await channel.send("☢️ **Выброс начался.**")
+
+                    if (
+                        prev_start is not None
+                        and not em_state.get("sent_20m")
+                        and now >= prev_start + timedelta(minutes=20)
+                    ):
+                        em_state["sent_20m"] = True
+                        save_state(state)
+                        await channel.send("⏱️ **20-я минута выброса.**")
+
+                    if (
+                        prev_end is not None
+                        and end_iso != em_state.get("last_end")
+                        and not em_state.get("sent_end")
+                        and (prev_start is None or prev_end >= prev_start)
+                    ):
+                        em_state["last_end"] = end_iso
+                        em_state["sent_end"] = True
+                        save_state(state)
+                        await channel.send("✅ **Выброс закончился.**")
+        except Exception as exc:
+            print(f"[emission] Ошибка опроса: {type(exc).__name__}: {exc}", flush=True)
+
+        await asyncio.sleep(POLL_INTERVAL)
+
+
+async def snowstorm_loop(
+    session: aiohttp.ClientSession, channel: discord.abc.Messageable, state: dict
+) -> None:
+    if not SNOWSTORM_URL:
+        print("[snowstorm] SNOWSTORM_URL не задан — опрос выключен", flush=True)
+        return
+
+    print(
+        f"[snowstorm] Опрос запущен: {SNOWSTORM_URL} (каждые {POLL_INTERVAL}с)",
+        flush=True,
+    )
+    storm_state = state["snowstorm"]
+
+    while not client.is_closed():
+        try:
+            data = await fetch_json(session, SNOWSTORM_URL)
+            parsed = parse_snowstorm_ru(data)
+            if parsed is None:
+                print(f"[snowstorm] Некорректный ответ API: {data}", flush=True)
+            else:
+                active_start, last_start = parsed
+                effective_start = active_start or last_start
+                start_iso = effective_start.isoformat() if effective_start else None
+
+                if not storm_state.get("initialized"):
+                    storm_state["initialized"] = True
+                    storm_state["last_start"] = start_iso
+                    save_state(state)
+                    print(f"[snowstorm] Инициализация RU: start={start_iso}", flush=True)
+                elif (
+                    effective_start is not None
+                    and start_iso != storm_state.get("last_start")
+                ):
+                    storm_state["last_start"] = start_iso
+                    save_state(state)
+                    msk_time = effective_start.astimezone(MSK).strftime("%H:%M:%S")
+                    await channel.send(
+                        f"❄️ **Снежная буря началась.** (время начала: {msk_time} МСК)"
+                    )
+        except Exception as exc:
+            print(
+                f"[snowstorm] Ошибка опроса: {type(exc).__name__}: {exc}", flush=True
+            )
+
+        await asyncio.sleep(POLL_INTERVAL)
 
 
 async def watcher_loop() -> None:
@@ -64,91 +214,17 @@ async def watcher_loop() -> None:
     channel = client.get_channel(CHANNEL_ID) or await client.fetch_channel(CHANNEL_ID)
     state = load_state()
 
-    if not SOURCE_URL:
-        print("[watcher] SOURCE_URL не задан — опрос выключен", flush=True)
-        return
-
-    print(f"[watcher] Опрос запущен: {SOURCE_URL} (каждые {POLL_INTERVAL}с)", flush=True)
-
     headers = {
         "User-Agent": "Mozilla/5.0",
-        "Referer": "https://lunar-zone.ru/emissions/tracking",
+        "Referer": "https://lunar-zone.ru/snowstorm/tracking",
         "Accept": "application/json, text/plain, */*",
     }
 
     async with aiohttp.ClientSession(headers=headers) as session:
-        while not client.is_closed():
-            try:
-                async with session.get(
-                    SOURCE_URL, timeout=aiohttp.ClientTimeout(total=10)
-                ) as resp:
-                    resp.raise_for_status()
-                    data = await resp.json(content_type=None)
-
-                parsed = parse_emission(data)
-                if parsed is None:
-                    print(f"[watcher] Некорректный ответ API: {data}", flush=True)
-                    await asyncio.sleep(POLL_INTERVAL)
-                    continue
-
-                prev_start, prev_end = parsed
-                now = datetime.now(timezone.utc)
-
-                start_iso = prev_start.isoformat() if prev_start else None
-                end_iso = prev_end.isoformat() if prev_end else None
-
-                # Первый запуск: фиксируем текущее состояние без ложных уведомлений
-                if not state.get("initialized"):
-                    state["initialized"] = True
-                    state["last_start"] = start_iso
-                    state["last_end"] = end_iso
-                    state["sent_20m"] = True
-                    state["sent_end"] = True
-                    save_state(state)
-                    print(
-                        f"[watcher] Инициализация: start={start_iso}, end={end_iso}",
-                        flush=True,
-                    )
-                    await asyncio.sleep(POLL_INTERVAL)
-                    continue
-
-                # 1. Начало нового выброса
-                if prev_start is not None and start_iso != state.get("last_start"):
-                    state["last_start"] = start_iso
-                    state["sent_20m"] = False
-                    state["sent_end"] = False
-                    save_state(state)
-                    await channel.send("☢️ **Выброс начался.**")
-
-                # 2. 20-я минута выброса
-                if (
-                    prev_start is not None
-                    and not state.get("sent_20m")
-                    and now >= prev_start + timedelta(minutes=20)
-                ):
-                    state["sent_20m"] = True
-                    save_state(state)
-                    await channel.send("⏱️ **20-я минута выброса.**")
-
-                # 3. Окончание выброса
-                if (
-                    prev_end is not None
-                    and end_iso != state.get("last_end")
-                    and not state.get("sent_end")
-                    and (prev_start is None or prev_end >= prev_start)
-                ):
-                    state["last_end"] = end_iso
-                    state["sent_end"] = True
-                    save_state(state)
-                    await channel.send("✅ **Выброс закончился.**")
-
-            except Exception as exc:
-                print(
-                    f"[watcher] Ошибка опроса: {type(exc).__name__}: {exc}",
-                    flush=True,
-                )
-
-            await asyncio.sleep(POLL_INTERVAL)
+        await asyncio.gather(
+            emission_loop(session, channel, state),
+            snowstorm_loop(session, channel, state),
+        )
 
 
 @client.event
