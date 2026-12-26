@@ -31,21 +31,42 @@ def save_state(state: dict) -> None:
     )
 
 
-def parse_emission(payload: object) -> tuple[bool, datetime | None]:
+def parse_emission(payload: object) -> tuple[bool, datetime | None] | None:
     """
-    Временный разбор ответа API.
-    После того как увидим [watcher] Sample JSON в логах, подгоним под реальные ключи.
+    Возвращает:
+    - None, если API вернул ошибку (например, success=False) — пропускаем тик без смены состояния.
+    - (is_active, started_at), когда данные валидны.
     """
     if not isinstance(payload, dict):
-        return False, None
+        return None
 
-    active = bool(payload.get("active"))
-    raw_start = payload.get("started_at")
+    if payload.get("success") is False:
+        return None
+
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+
+    active = bool(
+        data.get("active")
+        or data.get("is_active")
+        or data.get("emission_active")
+        or False
+    )
+
+    raw_start = (
+        data.get("started_at")
+        or data.get("start_time")
+        or data.get("last_emission")
+        or data.get("start")
+    )
+
     started_at = None
-    if raw_start:
+    if isinstance(raw_start, (int, float)):
+        started_at = datetime.fromtimestamp(raw_start, tz=timezone.utc)
+    elif raw_start:
         started_at = datetime.fromisoformat(
             str(raw_start).replace("Z", "+00:00")
         ).astimezone(timezone.utc)
+
     return active, started_at
 
 
@@ -59,7 +80,7 @@ async def watcher_loop() -> None:
         return
 
     print(f"[watcher] Опрос запущен: {SOURCE_URL} (каждые {POLL_INTERVAL}с)", flush=True)
-    logged_sample = False
+    last_logged_payload = None
 
     headers = {
         "User-Agent": "Mozilla/5.0",
@@ -76,11 +97,17 @@ async def watcher_loop() -> None:
                     resp.raise_for_status()
                     data = await resp.json(content_type=None)
 
-                if not logged_sample:
-                    print(f"[watcher] Sample JSON: {data}", flush=True)
-                    logged_sample = True
+                if data != last_logged_payload:
+                    print(f"[watcher] Payload: {data}", flush=True)
+                    last_logged_payload = data
 
-                is_active, site_start = parse_emission(data)
+                parsed = parse_emission(data)
+                if parsed is None:
+                    print(f"[watcher] API вернул ошибку, тик пропущен: {data}", flush=True)
+                    await asyncio.sleep(POLL_INTERVAL)
+                    continue
+
+                is_active, site_start = parsed
                 now = datetime.now(timezone.utc)
 
                 started_raw = state.get("started_at")
