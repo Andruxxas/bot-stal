@@ -20,7 +20,8 @@ CHANNEL_ID = int(os.getenv("CHANNEL_ID", "0"))
 SOURCE_URL = clean_url("SOURCE_URL")
 SNOWSTORM_URL = clean_url("SNOWSTORM_URL")
 POLL_INTERVAL = int(os.getenv("POLL_INTERVAL", "15"))
-LIVE_REFRESH_SECONDS = int(os.getenv("LIVE_REFRESH_SECONDS", "300"))
+LIVE_REFRESH_SECONDS = int(os.getenv("LIVE_REFRESH_SECONDS", "120"))
+DEFAULT_EMISSION_INTERVAL_MIN = int(os.getenv("EMISSION_INTERVAL_MIN", "180"))
 
 STATE_FILE = Path("state.json")
 MSK = timezone(timedelta(hours=3))
@@ -42,6 +43,8 @@ def load_state() -> dict:
             "initialized": False,
             "last_start": None,
             "last_end": None,
+            "next_start": None,
+            "history_starts": [],
             "sent_20m": False,
             "sent_end": False,
         },
@@ -85,13 +88,26 @@ def parse_dt(value: object) -> datetime | None:
     )
 
 
-def parse_emission(payload: object) -> tuple[datetime | None, datetime | None] | None:
+def parse_emission(payload: object) -> dict | None:
     if not isinstance(payload, dict) or payload.get("success") is not True:
         return None
     data = payload.get("data")
     if not isinstance(data, dict):
         return None
-    return parse_dt(data.get("previousStart")), parse_dt(data.get("previousEnd"))
+
+    prev_start = parse_dt(data.get("previousStart"))
+    prev_end = parse_dt(data.get("previousEnd"))
+    next_start = parse_dt(
+        data.get("nextStart")
+        or data.get("estimatedNext")
+        or data.get("nextEmission")
+        or data.get("predictedStart")
+    )
+    return {
+        "start": prev_start,
+        "end": prev_end,
+        "next_start": next_start,
+    }
 
 
 def parse_snowstorm_ru(payload: object) -> dict | None:
@@ -105,26 +121,100 @@ def parse_snowstorm_ru(payload: object) -> dict | None:
     active_start = parse_dt(source.get("started_at"))
     last_start = parse_dt(source.get("last_started_at"))
     last_end = parse_dt(source.get("last_ended_at"))
-    countdown_at = parse_dt(
-        source.get("countdown_at")
-        or source.get("forecast_at")
-        or payload.get("countdown_at")
-        or payload.get("forecast_at")
-    )
 
     return {
         "active_start": active_start,
         "last_start": last_start,
         "last_end": last_end,
-        "countdown_at": countdown_at,
         "fresh": bool(source.get("fresh", payload.get("fresh", False))),
     }
+
+
+def format_msk_hm(dt: datetime | None) -> str:
+    if dt is None:
+        return "—"
+    return dt.astimezone(MSK).strftime("%H:%M")
+
+
+def format_window_msk(start: datetime | None, end: datetime | None) -> str:
+    if start is None and end is None:
+        return "—"
+    start_s = format_msk_hm(start)
+    end_s = format_msk_hm(end)
+    if start is not None and end is not None and end >= start:
+        return f"{start_s}–{end_s} МСК"
+    return f"{start_s} МСК"
 
 
 def format_discord_ts(dt: datetime | None, style: str = "R") -> str:
     if dt is None:
         return "—"
     return f"<t:{int(dt.timestamp())}:{style}>"
+
+
+def compute_emission_phase(
+    now: datetime, start: datetime | None, end: datetime | None
+) -> tuple[str, discord.Color]:
+    if start is None:
+        return "Выброса нет", discord.Color.blurple()
+
+    elapsed = now - start
+    if elapsed < timedelta(minutes=0):
+        return "Выброса нет", discord.Color.blurple()
+
+    if elapsed < timedelta(seconds=45):
+        return "Начало", discord.Color.gold()
+    if elapsed < timedelta(minutes=2):
+        return "Опасно", discord.Color.orange()
+    if elapsed < timedelta(minutes=4):
+        return "Смертельно", discord.Color.red()
+
+    if end is not None and now <= end + timedelta(minutes=15):
+        return "Можно лутать", discord.Color.green()
+    if elapsed < timedelta(minutes=20):
+        return "Можно лутать", discord.Color.green()
+
+    return "Выброса нет", discord.Color.blurple()
+
+
+def compute_expected_emission_window(
+    now: datetime, em_state: dict, api_next: datetime | None
+) -> tuple[datetime | None, datetime | None, bool]:
+    if api_next is not None and api_next > now - timedelta(minutes=15):
+        return api_next - timedelta(minutes=10), api_next + timedelta(minutes=20), False
+
+    starts: list[datetime] = []
+    for item in em_state.get("history_starts", []):
+        dt = parse_dt(item)
+        if dt is not None:
+            starts.append(dt)
+    last_start = parse_dt(em_state.get("last_start"))
+    if last_start is not None and last_start not in starts:
+        starts.append(last_start)
+    starts.sort()
+
+    interval = timedelta(minutes=DEFAULT_EMISSION_INTERVAL_MIN)
+    if len(starts) >= 2:
+        deltas = [
+            starts[i] - starts[i - 1]
+            for i in range(1, len(starts))
+            if timedelta(minutes=30) <= (starts[i] - starts[i - 1]) <= timedelta(hours=12)
+        ]
+        if deltas:
+            interval = sum(deltas, timedelta(0)) / len(deltas)
+
+    if last_start is None:
+        return None, None, True
+
+    expected_center = last_start + interval
+    while expected_center < now - timedelta(minutes=20):
+        expected_center += interval
+
+    return (
+        expected_center - timedelta(minutes=15),
+        expected_center + timedelta(minutes=15),
+        True,
+    )
 
 
 async def fetch_json(session: aiohttp.ClientSession, url: str) -> object:
@@ -162,7 +252,7 @@ async def get_or_create_live_message(
             async for msg in channel.history(limit=15):
                 if msg.author.id == client.user.id and msg.embeds:
                     title = msg.embeds[0].title or ""
-                    if "Live-статус" in title:
+                    if "Live-статус" in title or "505 • Зона RU" in title:
                         live_state["message_id"] = msg.id
                         save_state(state)
                         if not getattr(msg, "pinned", False) and hasattr(msg, "pin"):
@@ -176,42 +266,58 @@ async def get_or_create_live_message(
 
     try:
         embed = discord.Embed(
-            title="📡 STALZONE / RU — Live-статус",
-            description="Инициализация телеметрии...",
+            title="📡 505 • Зона RU — Live-статус",
+            description="Загрузка телеметрии...",
             color=discord.Color.blurple(),
             timestamp=datetime.now(timezone.utc),
         )
         msg = await channel.send(embed=embed, silent=True)
         live_state["message_id"] = msg.id
         save_state(state)
-
         try:
             await msg.pin(reason="Live-статус выбросов и бури")
         except discord.Forbidden:
-            print(
-                "[live] Нет права Manage Messages для закрепления карточки",
-                flush=True,
-            )
+            print("[live] Нет права Manage Messages для закрепления карточки", flush=True)
         except Exception as exc:
-            print(
-                f"[live] Не удалось закрепить карточку: {type(exc).__name__}: {exc}",
-                flush=True,
-            )
-
+            print(f"[live] Не удалось закрепить карточку: {type(exc).__name__}: {exc}", flush=True)
         return msg
     except Exception as exc:
-        print(
-            f"[live] Не удалось создать карточку: {type(exc).__name__}: {exc}",
-            flush=True,
-        )
+        print(f"[live] Не удалось создать карточку: {type(exc).__name__}: {exc}", flush=True)
         return None
 
 
 async def sync_live_card(
     channel: discord.abc.Messageable, state: dict, snapshot: dict
 ) -> None:
+    now = datetime.now(timezone.utc)
+    em_start = parse_dt(snapshot.get("emission_start"))
+    em_end = parse_dt(snapshot.get("emission_end"))
+    em_next = parse_dt(snapshot.get("emission_next_start"))
+
+    em_phase, em_color = compute_emission_phase(now, em_start, em_end)
+    exp_from, exp_to, is_approx = compute_expected_emission_window(
+        now, state["emission"], em_next
+    )
+
+    storm_start = parse_dt(snapshot.get("storm_start"))
+    storm_end = parse_dt(snapshot.get("storm_end"))
+    storm_active = bool(snapshot.get("storm_active"))
+    storm_status = "Идёт" if storm_active else "Бури нет"
+
+    view_model = {
+        "em_phase": em_phase,
+        "em_start": em_start.isoformat() if em_start else None,
+        "em_end": em_end.isoformat() if em_end else None,
+        "exp_from": exp_from.isoformat() if exp_from else None,
+        "exp_to": exp_to.isoformat() if exp_to else None,
+        "is_approx": is_approx,
+        "storm_status": storm_status,
+        "storm_start": storm_start.isoformat() if storm_start else None,
+        "storm_end": storm_end.isoformat() if storm_end else None,
+    }
+
     live_state = state["live_status"]
-    signature = json.dumps(snapshot, sort_keys=True, ensure_ascii=False)
+    signature = json.dumps(view_model, sort_keys=True, ensure_ascii=False)
     now_ts = asyncio.get_running_loop().time()
 
     changed = signature != live_state.get("last_signature")
@@ -226,49 +332,44 @@ async def sync_live_card(
     if msg is None:
         return
 
-    em_start = parse_dt(snapshot.get("emission_start"))
-    em_end = parse_dt(snapshot.get("emission_end"))
-    storm_start = parse_dt(snapshot.get("storm_start"))
-    storm_end = parse_dt(snapshot.get("storm_end"))
-    storm_countdown = parse_dt(snapshot.get("storm_countdown_at"))
-    storm_active = bool(snapshot.get("storm_active"))
-    storm_fresh = bool(snapshot.get("storm_fresh"))
+    if exp_from and exp_to:
+        prefix = "~" if is_approx else ""
+        expected_line = (
+            f"{prefix}{format_msk_hm(exp_from)}–{format_msk_hm(exp_to)} МСК "
+            f"({format_discord_ts(exp_from, 'R')})"
+        )
+    else:
+        expected_line = "—"
 
     embed = discord.Embed(
-        title="📡 STALZONE / RU — Live-статус",
-        color=discord.Color.teal() if storm_active else discord.Color.blurple(),
-        timestamp=datetime.now(timezone.utc),
+        title="📡 505 • Зона RU — Live-статус",
+        color=discord.Color.teal() if storm_active else em_color,
+        timestamp=now,
     )
 
     embed.add_field(
         name="☢️ Выброс",
         value=(
-            f"Последний старт: {format_discord_ts(em_start, 't')} ({format_discord_ts(em_start, 'R')})\n"
-            f"Последний конец: {format_discord_ts(em_end, 't')}"
+            f"**Статус:** {em_phase}\n"
+            f"**Последний выброс:** {format_window_msk(em_start, em_end)} ({format_discord_ts(em_start, 'R')})\n"
+            f"**Ожидается:** {expected_line}"
         ),
         inline=False,
     )
-
-    storm_status_line = "Статус: активна" if storm_active else "Статус: ожидание"
-    storm_forecast_line = (
-        f"Прогноз / окно: {format_discord_ts(storm_countdown, 'R')} ({format_discord_ts(storm_countdown, 't')})"
-        if storm_countdown
-        else "Прогноз / окно: —"
-    )
-    fresh_label = "свежий" if storm_fresh else "кэш"
 
     embed.add_field(
         name="❄️ Снежная буря",
         value=(
-            f"{storm_status_line} • данные: {fresh_label}\n"
-            f"Последний старт: {format_discord_ts(storm_start, 't')} ({format_discord_ts(storm_start, 'R')})\n"
-            f"Последний конец: {format_discord_ts(storm_end, 't')}\n"
-            f"{storm_forecast_line}"
+            f"**Статус:** {storm_status}\n"
+            f"**Последняя буря:** {format_window_msk(storm_start, storm_end)} ({format_discord_ts(storm_end or storm_start, 'R')})\n"
+            f"**Интервал:** между бурями 70–71 минута"
         ),
         inline=False,
     )
 
-    embed.set_footer(text="Уведомления ниже в ленте • карточка обновляется автоматически")
+    embed.set_footer(
+        text="Окно выброса по API короткое, поэтому прогноз ориентировочный • алерты в ленте"
+    )
 
     try:
         await msg.edit(embed=embed)
@@ -294,6 +395,7 @@ async def emission_loop(
 
     print(f"[emission] Опрос запущен: {SOURCE_URL} (каждые {POLL_INTERVAL}с)", flush=True)
     em_state = state["emission"]
+    em_state.setdefault("history_starts", [])
 
     while not client.is_closed():
         try:
@@ -302,13 +404,17 @@ async def emission_loop(
             if parsed is None:
                 print(f"[emission] Некорректный ответ API: {data}", flush=True)
             else:
-                prev_start, prev_end = parsed
+                prev_start = parsed["start"]
+                prev_end = parsed["end"]
                 now = datetime.now(timezone.utc)
                 start_iso = prev_start.isoformat() if prev_start else None
                 end_iso = prev_end.isoformat() if prev_end else None
 
                 snapshot["emission_start"] = start_iso
                 snapshot["emission_end"] = end_iso
+                snapshot["emission_next_start"] = (
+                    parsed["next_start"].isoformat() if parsed["next_start"] else None
+                )
 
                 if not em_state.get("initialized"):
                     em_state["initialized"] = True
@@ -316,6 +422,8 @@ async def emission_loop(
                     em_state["last_end"] = end_iso
                     em_state["sent_20m"] = True
                     em_state["sent_end"] = True
+                    if start_iso and start_iso not in em_state["history_starts"]:
+                        em_state["history_starts"].append(start_iso)
                     save_state(state)
                     print(
                         f"[emission] Инициализация: start={start_iso}, end={end_iso}",
@@ -326,6 +434,9 @@ async def emission_loop(
                         em_state["last_start"] = start_iso
                         em_state["sent_20m"] = False
                         em_state["sent_end"] = False
+                        if start_iso not in em_state["history_starts"]:
+                            em_state["history_starts"].append(start_iso)
+                            em_state["history_starts"] = em_state["history_starts"][-15:]
                         save_state(state)
                         await channel.send("☢️ **Выброс начался.**")
 
@@ -387,7 +498,6 @@ async def snowstorm_loop(
                 active_start = parsed["active_start"]
                 last_start = parsed["last_start"]
                 last_end = parsed["last_end"]
-                countdown_at = parsed["countdown_at"]
 
                 effective_start = active_start or last_start
                 now = datetime.now(timezone.utc)
@@ -397,11 +507,7 @@ async def snowstorm_loop(
 
                 snapshot["storm_start"] = start_iso
                 snapshot["storm_end"] = end_iso
-                snapshot["storm_countdown_at"] = (
-                    countdown_at.isoformat() if countdown_at else None
-                )
                 snapshot["storm_active"] = active_start is not None
-                snapshot["storm_fresh"] = parsed["fresh"]
 
                 if not storm_state.get("initialized"):
                     storm_state["initialized"] = True
@@ -484,11 +590,10 @@ async def watcher_loop() -> None:
     snapshot = {
         "emission_start": state["emission"].get("last_start"),
         "emission_end": state["emission"].get("last_end"),
+        "emission_next_start": state["emission"].get("next_start"),
         "storm_start": state["snowstorm"].get("last_start"),
         "storm_end": state["snowstorm"].get("last_end"),
-        "storm_countdown_at": None,
         "storm_active": False,
-        "storm_fresh": False,
     }
 
     headers = {
