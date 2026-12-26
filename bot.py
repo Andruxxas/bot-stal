@@ -592,4 +592,43 @@ async def watcher_loop() -> None:
     snapshot = {
         "emission_start": state["emission"].get("last_start"),
         "emission_end": state["emission"].get("last_end"),
-        "emission_next_start": state["
+        "emission_next_start": state["emission"].get("next_start"),
+        "storm_start": state["snowstorm"].get("last_start"),
+        "storm_end": state["snowstorm"].get("last_end"),
+        "storm_active": False,
+    }
+
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Referer": "https://lunar-zone.ru/snowstorm/tracking",
+        "Origin": "https://lunar-zone.ru",
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
+        "Sec-Fetch-Dest": "empty",
+        "Sec-Fetch-Mode": "cors",
+        "Sec-Fetch-Site": "same-origin",
+    }
+
+    async with aiohttp.ClientSession(headers=headers) as session:
+        await asyncio.gather(
+            emission_loop(session, channel, state, snapshot),
+            snowstorm_loop(session, channel, state, snapshot),
+        )
+
+
+@client.event
+async def on_ready() -> None:
+    print(f"Бот запущен как {client.user} (ID: {client.user.id})", flush=True)
+    if not getattr(client, "_watcher_started", False):
+        client._watcher_started = True
+        client.loop.create_task(watcher_loop())
+
+
+if not TOKEN or not CHANNEL_ID:
+    raise RuntimeError("Не заданы DISCORD_TOKEN или CHANNEL_ID.")
+
+client.run(TOKEN)
