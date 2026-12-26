@@ -208,6 +208,12 @@ def compute_emission_phase(
     if elapsed < timedelta(minutes=0):
         return "Безопасно", discord.Color.blurple()
 
+    # Если конец выброса уже прошёл — не рисуем «Смертельно» по elapsed от старта.
+    if end is not None and now > end:
+        if now <= end + timedelta(minutes=15):
+            return "Можно лутать", discord.Color.green()
+        return "Безопасно", discord.Color.blurple()
+
     if elapsed < timedelta(minutes=3):
         return "Начало", discord.Color.gold()
     if elapsed < timedelta(minutes=5):
@@ -215,11 +221,7 @@ def compute_emission_phase(
     if elapsed < timedelta(minutes=8):
         return "Смертельно", discord.Color.red()
 
-    if (
-        is_active
-        or (end is not None and now <= end + timedelta(minutes=15))
-        or elapsed < timedelta(minutes=20)
-    ):
+    if is_active or elapsed < timedelta(minutes=20):
         return "Можно лутать", discord.Color.green()
 
     return "Безопасно", discord.Color.blurple()
@@ -497,8 +499,6 @@ async def emission_loop(
                             em_state["history_starts"].append(start_iso)
                             em_state["history_starts"] = em_state["history_starts"][-15:]
 
-                        # Если в том же опросе уже пришёл новый end в прошлом,
-                        # фиксируем его без мгновенного дубля «закончился».
                         if end_changed and (prev_start is None or prev_end >= prev_start):
                             em_state["last_end"] = end_iso
                             if now - prev_end > timedelta(minutes=3):
