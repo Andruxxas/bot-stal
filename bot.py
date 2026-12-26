@@ -195,7 +195,7 @@ def map_api_phase(api_phase: str | None) -> tuple[str, discord.Color] | None:
     if norm in {"loot", "можно лутать", "aftermath", "cooldown"}:
         return "Можно лутать", discord.Color.green()
     if norm in {"safe", "безопасно", "none", "idle"}:
-        return "Безопасно", discord.Color.blurple()
+        return "Выброс закончился, можно передохнуть", discord.Color.blurple()
     return None
 
 
@@ -210,10 +210,16 @@ def compute_emission_phase(
     loot_since = parse_dt(em_state.get("loot_since"))
     loot_window = timedelta(minutes=LOOT_WINDOW_MIN)
 
+    # Защита от протухшего loot_since после рестарта или долгого простоя
+    if loot_since is not None and now >= loot_since + loot_window:
+        em_state["loot_since"] = None
+        loot_since = None
+
     if loot_since is not None:
-        if now < loot_since + loot_window:
-            return "Можно лутать", discord.Color.green()
-        return "Безопасно", discord.Color.blurple()
+        return "Можно лутать", discord.Color.green()
+
+    if start is not None and now - start > timedelta(hours=2):
+        return "Выброс закончился, можно передохнуть", discord.Color.blurple()
 
     mapped = map_api_phase(api_phase)
     if mapped is not None:
@@ -224,11 +230,11 @@ def compute_emission_phase(
         return phase_name, phase_color
 
     if start is None:
-        return "Безопасно", discord.Color.blurple()
+        return "Выброс закончился, можно передохнуть", discord.Color.blurple()
 
     elapsed = now - start
     if elapsed < timedelta(minutes=0):
-        return "Безопасно", discord.Color.blurple()
+        return "Выброс закончился, можно передохнуть", discord.Color.blurple()
 
     if elapsed < timedelta(minutes=3):
         return "Начало", discord.Color.gold()
@@ -237,11 +243,11 @@ def compute_emission_phase(
     if elapsed < timedelta(minutes=8):
         return "Смертельно", discord.Color.red()
 
-    if is_active or (end is not None and now >= end):
-        em_state["loot_since"] = now.isoformat()
+    if is_active or (end is not None and now >= end and now < end + loot_window):
+        em_state["loot_since"] = (end or now).isoformat()
         return "Можно лутать", discord.Color.green()
 
-    return "Безопасно", discord.Color.blurple()
+    return "Выброс закончился, можно передохнуть", discord.Color.blurple()
 
 
 def compute_expected_emission_window(
@@ -542,6 +548,10 @@ async def emission_loop(
                     em_state["sent_loot"] = True
                     em_state["sent_loot_20m"] = True
                     em_state["sent_end"] = True
+                    if prev_end is not None and now < prev_end + loot_window:
+                        em_state["loot_since"] = prev_end.isoformat()
+                    else:
+                        em_state["loot_since"] = None
                     if start_iso and start_iso not in em_state["history_starts"]:
                         em_state["history_starts"].append(start_iso)
                     save_state(state)
@@ -581,13 +591,22 @@ async def emission_loop(
                         await send_feed_alert(channel, state, "☢️ **Выброс начался**")
 
                     loot_since = parse_dt(em_state.get("loot_since"))
+                    if loot_since is not None and now >= loot_since + loot_window:
+                        loot_since = None
+                        em_state["loot_since"] = None
+                        save_state(state)
+
                     entered_loot = (
                         (parsed["api_phase"] or "").strip().lower()
                         in {"loot", "можно лутать", "aftermath", "cooldown"}
-                        or (prev_end is not None and now >= prev_end)
+                        or (
+                            prev_end is not None
+                            and now >= prev_end
+                            and now < prev_end + loot_window
+                        )
                     )
-                    if loot_since is None and entered_loot:
-                        loot_since = now
+                    if loot_since is None and entered_loot and not em_state.get("sent_end"):
+                        loot_since = prev_end if (prev_end is not None and now >= prev_end) else now
                         em_state["loot_since"] = loot_since.isoformat()
                         save_state(state)
 
@@ -619,6 +638,7 @@ async def emission_loop(
                     ):
                         if end_changed:
                             em_state["last_end"] = end_iso
+                        em_state["loot_since"] = None
                         em_state["sent_end"] = True
                         save_state(state)
                         await send_feed_alert(
