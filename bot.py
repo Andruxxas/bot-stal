@@ -7,10 +7,18 @@ from pathlib import Path
 import aiohttp
 import discord
 
+
+def clean_url(env_name: str) -> str:
+    raw = os.getenv(env_name, "").strip()
+    if "](http" in raw:
+        raw = raw.split("](http", 1)[0]
+    return raw.strip().strip('"').strip("'")
+
+
 TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
 CHANNEL_ID = int(os.getenv("CHANNEL_ID", "0"))
-SOURCE_URL = os.getenv("SOURCE_URL", "").strip()
-SNOWSTORM_URL = os.getenv("SNOWSTORM_URL", "").strip()
+SOURCE_URL = clean_url("SOURCE_URL")
+SNOWSTORM_URL = clean_url("SNOWSTORM_URL")
 POLL_INTERVAL = int(os.getenv("POLL_INTERVAL", "15"))
 
 STATE_FILE = Path("state.json")
@@ -57,7 +65,6 @@ def parse_dt(value: object) -> datetime | None:
     if value is None or value is False:
         return None
     if isinstance(value, (int, float)):
-        # В /web-api/snowstorm/status таймстампы приходят в миллисекундах
         ts = value / 1000.0 if value > 1e12 else float(value)
         return datetime.fromtimestamp(ts, tz=timezone.utc)
     return datetime.fromisoformat(str(value).replace("Z", "+00:00")).astimezone(
@@ -75,9 +82,6 @@ def parse_emission(payload: object) -> tuple[datetime | None, datetime | None] |
 
 
 def parse_snowstorm_ru(payload: object) -> tuple[datetime | None, datetime | None] | None:
-    """
-    Возвращает (active_started_at, last_started_at) для региона RU.
-    """
     if not isinstance(payload, dict):
         return None
 
@@ -91,9 +95,15 @@ def parse_snowstorm_ru(payload: object) -> tuple[datetime | None, datetime | Non
 
 
 async def fetch_json(session: aiohttp.ClientSession, url: str) -> object:
-    async with session.get(url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
-        resp.raise_for_status()
-        return await resp.json(content_type=None)
+    async with session.get(url, timeout=aiohttp.ClientTimeout(total=20)) as resp:
+        text = await resp.text()
+        if resp.status >= 400:
+            server = resp.headers.get("Server", "")
+            cf_ray = resp.headers.get("CF-RAY", "")
+            raise RuntimeError(
+                f"HTTP {resp.status} (Server={server}, CF-RAY={cf_ray}): {text[:200]!r}"
+            )
+        return json.loads(text)
 
 
 async def emission_loop(
@@ -215,9 +225,18 @@ async def watcher_loop() -> None:
     state = load_state()
 
     headers = {
-        "User-Agent": "Mozilla/5.0",
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/131.0.0.0 Safari/537.36"
+        ),
         "Referer": "https://lunar-zone.ru/snowstorm/tracking",
+        "Origin": "https://lunar-zone.ru",
         "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
+        "Sec-Fetch-Dest": "empty",
+        "Sec-Fetch-Mode": "cors",
+        "Sec-Fetch-Site": "same-origin",
     }
 
     async with aiohttp.ClientSession(headers=headers) as session:
