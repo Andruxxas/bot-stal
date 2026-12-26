@@ -20,7 +20,7 @@ CHANNEL_ID = int(os.getenv("CHANNEL_ID", "0"))
 SOURCE_URL = clean_url("SOURCE_URL")
 SNOWSTORM_URL = clean_url("SNOWSTORM_URL")
 POLL_INTERVAL = int(os.getenv("POLL_INTERVAL", "15"))
-LIVE_REFRESH_SECONDS = int(os.getenv("LIVE_REFRESH_SECONDS", "120"))
+LIVE_REFRESH_SECONDS = int(os.getenv("LIVE_REFRESH_SECONDS", "60"))
 DEFAULT_EMISSION_INTERVAL_MIN = int(os.getenv("EMISSION_INTERVAL_MIN", "180"))
 EMISSION_WINDOW_START_MIN = int(os.getenv("EMISSION_WINDOW_START_MIN", "120"))
 EMISSION_WINDOW_END_MIN = int(os.getenv("EMISSION_WINDOW_END_MIN", "240"))
@@ -99,16 +99,35 @@ def parse_emission(payload: object) -> dict | None:
 
     prev_start = parse_dt(data.get("previousStart"))
     prev_end = parse_dt(data.get("previousEnd"))
+    active_start = parse_dt(
+        data.get("currentStart")
+        or data.get("activeStart")
+        or data.get("startedAt")
+        or data.get("start")
+    )
     next_start = parse_dt(
         data.get("nextStart")
         or data.get("estimatedNext")
         or data.get("nextEmission")
         or data.get("predictedStart")
     )
+
+    is_active = bool(
+        data.get("isActive")
+        or data.get("active")
+        or data.get("inProgress")
+        or (active_start is not None)
+    )
+    api_phase = data.get("phase") or data.get("status") or data.get("stage")
+
+    effective_start = active_start or prev_start
     return {
-        "start": prev_start,
+        "start": effective_start,
+        "prev_start": prev_start,
         "end": prev_end,
         "next_start": next_start,
+        "is_active": is_active,
+        "api_phase": str(api_phase).strip() if api_phase else None,
     }
 
 
@@ -154,9 +173,34 @@ def format_discord_ts(dt: datetime | None, style: str = "R") -> str:
     return f"<t:{int(dt.timestamp())}:{style}>"
 
 
+def map_api_phase(api_phase: str | None) -> tuple[str, discord.Color] | None:
+    if not api_phase:
+        return None
+    norm = api_phase.strip().lower()
+    if norm in {"start", "начало", "starting"}:
+        return "Начало", discord.Color.gold()
+    if norm in {"danger", "опасно", "warning"}:
+        return "Опасно", discord.Color.orange()
+    if norm in {"deadly", "смертельно", "lethal", "peak"}:
+        return "Смертельно", discord.Color.red()
+    if norm in {"loot", "можно лутать", "aftermath", "cooldown"}:
+        return "Можно лутать", discord.Color.green()
+    if norm in {"safe", "безопасно", "none", "idle"}:
+        return "Безопасно", discord.Color.blurple()
+    return None
+
+
 def compute_emission_phase(
-    now: datetime, start: datetime | None, end: datetime | None
+    now: datetime,
+    start: datetime | None,
+    end: datetime | None,
+    api_phase: str | None = None,
+    is_active: bool = False,
 ) -> tuple[str, discord.Color]:
+    mapped = map_api_phase(api_phase)
+    if mapped is not None:
+        return mapped
+
     if start is None:
         return "Безопасно", discord.Color.blurple()
 
@@ -164,16 +208,18 @@ def compute_emission_phase(
     if elapsed < timedelta(minutes=0):
         return "Безопасно", discord.Color.blurple()
 
-    if elapsed < timedelta(seconds=45):
+    if elapsed < timedelta(minutes=3):
         return "Начало", discord.Color.gold()
-    if elapsed < timedelta(minutes=2):
+    if elapsed < timedelta(minutes=5):
         return "Опасно", discord.Color.orange()
-    if elapsed < timedelta(minutes=4):
+    if elapsed < timedelta(minutes=8):
         return "Смертельно", discord.Color.red()
 
-    if end is not None and now <= end + timedelta(minutes=15):
-        return "Можно лутать", discord.Color.green()
-    if elapsed < timedelta(minutes=20):
+    if (
+        is_active
+        or (end is not None and now <= end + timedelta(minutes=15))
+        or elapsed < timedelta(minutes=20)
+    ):
         return "Можно лутать", discord.Color.green()
 
     return "Безопасно", discord.Color.blurple()
@@ -292,8 +338,12 @@ async def sync_live_card(
     em_start = parse_dt(snapshot.get("emission_start"))
     em_end = parse_dt(snapshot.get("emission_end"))
     em_next = parse_dt(snapshot.get("emission_next_start"))
+    em_api_phase = snapshot.get("emission_api_phase")
+    em_active = bool(snapshot.get("emission_active"))
 
-    em_phase, em_color = compute_emission_phase(now, em_start, em_end)
+    em_phase, em_color = compute_emission_phase(
+        now, em_start, em_end, api_phase=em_api_phase, is_active=em_active
+    )
     exp_from, exp_to, is_approx = compute_expected_emission_window(
         now, state["emission"], em_next, em_start, em_end
     )
@@ -413,6 +463,8 @@ async def emission_loop(
                 snapshot["emission_next_start"] = (
                     parsed["next_start"].isoformat() if parsed["next_start"] else None
                 )
+                snapshot["emission_api_phase"] = parsed["api_phase"]
+                snapshot["emission_active"] = parsed["is_active"]
 
                 if not em_state.get("initialized"):
                     em_state["initialized"] = True
@@ -428,14 +480,35 @@ async def emission_loop(
                         flush=True,
                     )
                 else:
-                    if prev_start is not None and start_iso != em_state.get("last_start"):
+                    start_changed = (
+                        prev_start is not None
+                        and start_iso != em_state.get("last_start")
+                    )
+                    end_changed = (
+                        prev_end is not None
+                        and end_iso != em_state.get("last_end")
+                    )
+
+                    if start_changed:
                         em_state["last_start"] = start_iso
                         em_state["sent_20m"] = False
                         em_state["sent_end"] = False
                         if start_iso not in em_state["history_starts"]:
                             em_state["history_starts"].append(start_iso)
                             em_state["history_starts"] = em_state["history_starts"][-15:]
+
+                        # Если в том же опросе уже пришёл новый end в прошлом,
+                        # фиксируем его без мгновенного дубля «закончился».
+                        if end_changed and (prev_start is None or prev_end >= prev_start):
+                            em_state["last_end"] = end_iso
+                            if now - prev_end > timedelta(minutes=3):
+                                em_state["sent_end"] = True
+
                         save_state(state)
+                        print(
+                            f"[emission] Новый цикл: start={start_iso}, end={end_iso}",
+                            flush=True,
+                        )
                         await channel.send("☢️ **Выброс начался.**")
 
                     if (
@@ -448,8 +521,8 @@ async def emission_loop(
                         await channel.send("⏱️ **20-я минута выброса.**")
 
                     if (
-                        prev_end is not None
-                        and end_iso != em_state.get("last_end")
+                        not start_changed
+                        and end_changed
                         and not em_state.get("sent_end")
                         and (prev_start is None or prev_end >= prev_start)
                     ):
@@ -593,6 +666,8 @@ async def watcher_loop() -> None:
         "emission_start": state["emission"].get("last_start"),
         "emission_end": state["emission"].get("last_end"),
         "emission_next_start": state["emission"].get("next_start"),
+        "emission_api_phase": None,
+        "emission_active": False,
         "storm_start": state["snowstorm"].get("last_start"),
         "storm_end": state["snowstorm"].get("last_end"),
         "storm_active": False,
